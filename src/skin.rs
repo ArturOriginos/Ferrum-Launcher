@@ -110,6 +110,7 @@ pub fn prepare_instance(http: &Client, inst: &Instance, acc: &Account) -> Result
         &inst.mc_version,
         inst.loader,
         &mods_dir,
+        mods::Kind::Mod,
     )?;
     Ok(Some(format!(
         "Skin copied, CustomSkinLoader installed: {}",

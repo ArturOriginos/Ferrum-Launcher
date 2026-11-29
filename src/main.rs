@@ -6,11 +6,15 @@ mod avatar;
 mod config;
 mod custom;
 mod export;
+mod i18n;
+mod i18n_data;
+mod icons;
 mod import;
 mod java;
 mod launch;
 mod loaders;
 mod minecraft;
+mod modupdate;
 mod mods;
 mod msauth;
 mod net;
@@ -18,6 +22,7 @@ mod perf;
 mod skin;
 mod terms;
 mod theme;
+mod updates;
 mod util;
 
 fn main() -> eframe::Result<()> {

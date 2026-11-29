@@ -171,6 +171,10 @@ pub struct Settings {
     pub curseforge_key: String,
     /// Azure application (client) ID used for Microsoft sign-in (empty = the one built into this build, if any).
     pub ms_client_id: String,
+    /// Ask GitHub for a newer launcher version when the launcher starts.
+    pub check_updates: bool,
+    /// The language of the interface.
+    pub language: crate::i18n::Lang,
     pub mod_source: ModSource,
     pub accent: usize,
     /// Custom accent color (RGB); applies when `use_custom_accent` is on.
@@ -207,6 +211,8 @@ impl Default for Settings {
             hide_launcher: true,
             curseforge_key: String::new(),
             ms_client_id: String::new(),
+            check_updates: true,
+            language: crate::i18n::detect(),
             mod_source: ModSource::Modrinth,
             accent: 0,
             use_custom_accent: false,

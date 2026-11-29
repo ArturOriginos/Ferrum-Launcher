@@ -6,7 +6,11 @@ A Minecraft launcher written in Rust. A single executable, no Electron and no in
 - **Loaders**: Vanilla, Fabric, Quilt, Forge, NeoForge
 - **Modpack export** to `.mrpack` and **skins** for offline accounts
 - **Modpack import**: Modrinth (`.mrpack`) and CurseForge (`.zip`), just drag the file into the window
-- **Mods**: search and install from CurseForge or Modrinth, enable or disable with one click
+- **Mods**: search and install from CurseForge or Modrinth with the mod icons in the results, enable or disable with one click, and update them with one click
+- **Resource packs and shaders**: search and install them the same way, per instance
+- **Modpacks**: search Modrinth or CurseForge and install a modpack as a new instance straight from the launcher
+- **Languages**: English, Russian and Ukrainian
+- **Updates**: the launcher tells you when a newer version is published on GitHub
 - **Accounts**: licensed accounts through Microsoft sign-in, offline and temporary accounts (created in the launcher, valid for 24 hours), with a choice of avatar: 11 character heads or the face of your skin
 - **Java**: the required version is picked or downloaded automatically
 - **Optimization**: Sodium (Fabric, Quilt, NeoForge) and OptiFine (Forge) are installed automatically
@@ -43,6 +47,20 @@ Select an instance on the **Instances** page and press **Export**. The `.mrpack`
 ## Skins
 
 In **Accounts → Skin** choose a 64×64 or 64×32 PNG (up to 200 KB) or drag the file into the window. In the game the skin is shown by the [CustomSkinLoader](https://modrinth.com/mod/customskinloader) mod, which the launcher installs by itself for instances with Fabric, Quilt, Forge and NeoForge. The skin is visible only in your own game, other players will not see it.
+
+## Languages
+
+Pick **English**, **Русский** or **Українська** in **Settings → Language**; the interface changes at once, including the terms of use. The first time the launcher starts it takes the language of the system if it is Russian or Ukrainian, otherwise English. A text that has no translation yet is shown in English. The texts are in `src/i18n_data.rs` (English, Russian, Ukrainian), so adding or fixing a translation is a one-line change.
+
+## Mods, resource packs, shaders and modpacks
+
+The **Content** tab searches Modrinth or CurseForge. Choose the type (**Mods**, **Resource packs**, **Shaders**, **Modpacks**) and the source, search, and press **Install**. Mods, resource packs and shaders go into the selected instance (`mods`, `resourcepacks`, `shaderpacks`); a modpack is downloaded and imported as a new instance, with a progress window. Shaders need Iris (Fabric, Quilt, NeoForge) or OptiFine (Forge) in the instance.
+
+**Updating mods.** Press **Check for updates** above the list of installed mods. The launcher looks up the newest compatible version of every enabled mod on Modrinth by the SHA-1 checksum of its file, so it works for mods that were downloaded from anywhere, as long as Modrinth knows the file. Then press **Update** next to one mod or **Update all**. The old file is removed only after the new one has been downloaded and verified. Mods that Modrinth does not know (for example files that exist only on CurseForge) are not checked.
+
+## Launcher updates
+
+On start the launcher asks GitHub for the latest published release and, if its number is higher than the running version, shows a notice with a link to the release page. Nothing is downloaded or installed automatically. You can turn the check off or run it by hand in **Settings → Updates**. Only releases whose tag looks like a version number (`v1.2.3`) are compared.
 
 ## Microsoft sign-in
 

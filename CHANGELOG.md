@@ -4,10 +4,48 @@ Versions follow [SemVer](https://semver.org/): `0.MINOR.PATCH`.
 A new feature bumps MINOR (0.1.0 → 0.2.0), a fix bumps PATCH (0.1.0 → 0.1.1).
 Every version has a matching git tag `vX.Y.Z` and a release on GitHub.
 
-## [0.10.1] — build fix
-- Fixed the failing `cargo test` in CI: the test `light_palettes_are_detected` used the wrong palette numbers (Sakura is number 7, Sand is 8, Neon is dark). Only the test was wrong, the launcher itself drew the palettes correctly
-- The stroke widths are now written as `f32` explicitly. The newest Rust compiler warned that the old form will stop compiling in a future release
-- The release tag has to match the version in `Cargo.toml`: for this version the tag is `v0.10.1`
+## [0.16.0] — launcher update check
+- On start the launcher asks GitHub for the latest published release and shows a notice with a link to its page when the number is higher than the running version (a tag like `test` is ignored, only version-like tags are compared)
+- Nothing is downloaded or installed automatically, the notice can be dismissed with **Later**
+- **Settings → Updates**: a switch for the check on start and a **Check now** button
+- Only a GitHub page can be opened from the notice
+- The terms of use mention the new contact with GitHub, so they are shown again after the update
+
+## [0.15.0] — resource packs and shaders
+- The mods page became the **Content** page with a type switch: **Mods**, **Resource packs**, **Shaders**, **Modpacks**
+- Resource packs and shaders are searched and installed from Modrinth and CurseForge into the selected instance (`resourcepacks`, `shaderpacks`), with the same icons, and the installed ones are listed with enable, disable and delete
+- File names from the internet are reduced to a plain name, so a file can never be written outside the target folder
+- Tests for the folders and file types of every content type
+
+## [0.14.0] — modpacks from the launcher
+- Modpacks can be searched on Modrinth or CurseForge and installed with one button: the launcher downloads the newest file and imports it as a new instance with the usual import window and progress
+- Works with the same safety checks as importing a file (allowed hosts, paths checked), and the downloaded file is removed afterwards
+
+## [0.13.0] — update mods with one click
+- **Check for updates** above the installed mods: the newest compatible version of every enabled mod is looked up on Modrinth by the SHA-1 checksum of the file, so it works for mods from any source that Modrinth knows
+- **Update** next to a mod and **Update all**; the new file is downloaded and verified first and only then the old one is removed, so a failed download leaves the old mod in place
+- Mods that Modrinth does not know are not checked
+
+## [0.12.0] — languages
+- The interface can be switched between **English**, **Русский** and **Українська** in **Settings → Language**, and it changes at once
+- The terms of use are shown in the chosen language
+- On the first start the language of the system is used if it is Russian or Ukrainian
+- All texts live in one table (`src/i18n_data.rs`); a text without a translation is shown in English, so nothing breaks
+- Tests check the table (the same placeholders in every language, no duplicates) and the matching of texts with changing parts
+
+## [0.11.1] — release workflow
+- The release build starts for a tag with any name (the `v` prefix is no longer needed) and also when a release is published in GitHub for an existing tag
+- The release is created at once if it does not exist yet, and each of the four builds uploads its files into it as soon as it is ready, without waiting for the others
+- File names use the tag name with characters that are not allowed in file names replaced by `-`
+- A tag that differs from the version in `Cargo.toml` no longer stops the release, a warning is shown instead
+- A failed build provenance attestation (for example in a private repository) no longer breaks the release
+- The builds do not keep the repository token in the git configuration
+
+## [0.11.0] — mod icons
+- The mod search results show the icons of the mods, taken from Modrinth or CurseForge
+- The icons load in the background, so the results appear at once and the pictures arrive a moment later. Until then (or if a mod has no icon) a letter on a plain square is shown
+- Safety: icons are downloaded only over https from the image servers of Modrinth and CurseForge, a redirect to another host is refused, every icon is limited to 1 MB and shrunk to 64×64 pixels
+- Tests for the allowed hosts, the image decoding and the hand-over of finished icons
 
 ## [0.10.0] — Microsoft sign-in
 - A separate **Microsoft account** block at the top of **Accounts**: sign in with a licensed Minecraft account and play on online-mode servers
@@ -127,5 +165,4 @@ Every version has a matching git tag `vX.Y.Z` and a release on GitHub.
 - Release builds for Windows, Linux and macOS through GitHub Actions
 
 ## Plan
-- 0.11.0 — one-click mod updates
 - 1.0.0 — stable release

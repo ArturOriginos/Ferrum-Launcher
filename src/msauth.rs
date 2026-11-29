@@ -54,7 +54,10 @@ pub fn safe_verification_url(u: &str) -> bool {
     let Some(rest) = u.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = rest
+        .split(|c| c == '/' || c == '?' || c == '#')
+        .next()
+        .unwrap_or("");
     if host.is_empty() || host.contains('@') || host.contains(':') {
         return false;
     }

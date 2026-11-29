@@ -1,16 +1,20 @@
 use crate::avatar;
 use crate::config::*;
+use crate::i18n::{self, tr, tr_dyn};
 use crate::custom;
 use crate::export;
 use crate::import;
 use crate::skin;
 use crate::launch;
 use crate::minecraft::{self, McVersion};
+use crate::icons;
 use crate::msauth;
+use crate::modupdate;
 use crate::mods::{self, InstalledMod, ModHit};
 use crate::net::{self, Progress, ProgressState, Slot};
 use crate::terms;
 use crate::theme;
+use crate::updates;
 use crate::util::{fmt_num, fmt_playtime, open_path, open_url, total_ram_mb};
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
@@ -131,8 +135,22 @@ pub struct App {
     faces: std::collections::HashMap<String, egui::TextureHandle>,
     avatar_tex: std::collections::HashMap<&'static str, egui::TextureHandle>,
     avatar_edit: Option<String>,
+    mod_icons: std::collections::HashMap<String, egui::TextureHandle>,
+    mod_icon_requested: std::collections::HashSet<String>,
+    icon_inbox: icons::IconInbox,
     ms_login: Option<msauth::LoginHandle>,
     ms_msg: Option<(bool, String)>,
+    content_kind: mods::Kind,
+    mod_updates: Vec<modupdate::Update>,
+    mod_update_slot: Slot<Result<Vec<modupdate::Update>, String>>,
+    mod_update_busy: bool,
+    mod_update_msg: String,
+    update_slot: Slot<Result<updates::Release, String>>,
+    update_info: Option<updates::Release>,
+    update_msg: Option<(bool, String)>,
+    update_manual: bool,
+    update_checking: bool,
+    update_dismissed: bool,
     skin_edit: Option<String>,
     skin_path_input: String,
     skin_msg: Option<(bool, String)>,
@@ -143,6 +161,7 @@ impl App {
         let mut cfg = Config::load();
         cfg.purge_expired();
         cfg.save();
+        i18n::set(cfg.settings.language);
         let http = net::http_client();
         theme::set_palette(cfg.settings.palette);
         theme::set_radius(cfg.settings.radius);
@@ -220,8 +239,22 @@ impl App {
                 })
                 .collect(),
             avatar_edit: None,
+            mod_icons: std::collections::HashMap::new(),
+            mod_icon_requested: std::collections::HashSet::new(),
+            icon_inbox: icons::IconInbox::new(),
             ms_login: None,
             ms_msg: None,
+            content_kind: mods::Kind::Mod,
+            mod_updates: Vec::new(),
+            mod_update_slot: Slot::new(),
+            mod_update_busy: false,
+            mod_update_msg: String::new(),
+            update_slot: Slot::new(),
+            update_info: None,
+            update_msg: None,
+            update_manual: false,
+            update_checking: false,
+            update_dismissed: false,
             skin_edit: None,
             skin_path_input: String::new(),
             skin_msg: None,
@@ -237,6 +270,9 @@ impl App {
         }
         if app.cfg.settings.has_bg {
             app.reload_bg(&cc.egui_ctx);
+        }
+        if app.cfg.settings.check_updates {
+            app.start_launcher_update_check(false);
         }
         app
     }
@@ -272,7 +308,7 @@ impl App {
                 Ok(()) => {
                     self.cfg.settings.has_bg = true;
                     self.reload_bg(ctx);
-                    self.custom_msg = Some((true, "Background applied".to_string()));
+                    self.custom_msg = Some((true, tr("Background applied").to_string()));
                     self.dirty = true;
                 }
                 Err(e) => self.custom_msg = Some((false, format!("{e:#}"))),
@@ -281,20 +317,20 @@ impl App {
                 Ok(()) => {
                     self.cfg.settings.has_icon = true;
                     self.reload_icon(ctx);
-                    self.custom_msg = Some((true, "Icon applied".to_string()));
+                    self.custom_msg = Some((true, tr("Icon applied").to_string()));
                     self.dirty = true;
                 }
                 Err(e) => self.custom_msg = Some((false, format!("{e:#}"))),
             },
             CustomKind::Skin => {
                 let Some(uuid) = self.cfg.selected_account.clone() else {
-                    self.custom_msg = Some((false, "Create and select an account first".to_string()));
+                    self.custom_msg = Some((false, tr("Create and select an account first").to_string()));
                     return;
                 };
                 if self.cfg.accounts.iter().any(|a| a.uuid == uuid && a.microsoft) {
                     self.custom_msg = Some((
                         false,
-                        "The skin of a Microsoft account is changed on minecraft.net".to_string(),
+                        tr("The skin of a Microsoft account is changed on minecraft.net").to_string(),
                     ));
                     return;
                 }
@@ -312,13 +348,13 @@ impl App {
                 custom::remove_background();
                 self.cfg.settings.has_bg = false;
                 self.reload_bg(ctx);
-                self.custom_msg = Some((true, "Background removed".to_string()));
+                self.custom_msg = Some((true, tr("Background removed").to_string()));
             }
             CustomKind::Icon => {
                 custom::remove_icon();
                 self.cfg.settings.has_icon = false;
                 self.reload_icon(ctx);
-                self.custom_msg = Some((true, "Default icon restored".to_string()));
+                self.custom_msg = Some((true, tr("Default icon restored").to_string()));
             }
             CustomKind::Skin => {}
         }
@@ -335,24 +371,24 @@ impl App {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let mut choice: Option<Option<CustomKind>> = None;
-        egui::Window::new("What should be done with the image?")
+        egui::Window::new(tr("What should be done with the image?"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(RichText::new(name).size(16.0));
-                ui.label(muted("Background: up to 10 MB, from 800×450 px. Icon: up to 5 MB, strictly square, from 128×128 px."));
+                ui.label(muted(tr("Background: up to 10 MB, from 800×450 px. Icon: up to 5 MB, strictly square, from 128×128 px.")));
                 ui.horizontal(|ui| {
-                    if accent_btn(ui, "Use as background", accent).clicked() {
+                    if accent_btn(ui, tr("Use as background"), accent).clicked() {
                         choice = Some(Some(CustomKind::Background));
                     }
-                    if ui.button("Use as icon").clicked() {
+                    if ui.button(tr("Use as icon")).clicked() {
                         choice = Some(Some(CustomKind::Icon));
                     }
-                    if ui.button("Use as skin").clicked() {
+                    if ui.button(tr("Use as skin")).clicked() {
                         choice = Some(Some(CustomKind::Skin));
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         choice = Some(None);
                     }
                 });
@@ -417,38 +453,38 @@ impl App {
         let accent = self.accent();
         let snap = self.export_progress.as_ref().map(|p| p.snapshot());
         let (mut start, mut close, mut open) = (false, false, false);
-        egui::Window::new("Export modpack")
+        egui::Window::new(tr("Export modpack"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(560.0)
             .show(ctx, |ui| {
                 ui.label(muted(
-                    "Creates a .mrpack file. You can send it to a friend or import it into another launcher.",
+                    tr("Creates a .mrpack file. You can send it to a friend or import it into another launcher."),
                 ));
                 egui::Grid::new("export_grid")
                     .num_columns(2)
                     .spacing([14.0, 10.0])
                     .show(ui, |ui| {
-                        ui.label("Name");
+                        ui.label(tr("Name"));
                         ui.add(TextEdit::singleline(&mut st.name).desired_width(320.0));
                         ui.end_row();
-                        ui.label("Modpack version");
+                        ui.label(tr("Modpack version"));
                         ui.add(TextEdit::singleline(&mut st.version).desired_width(120.0));
                         ui.end_row();
                     });
                 ui.checkbox(
                     &mut st.include_configs,
-                    "Include settings: config, resource packs, shaders, options.txt",
+                    tr("Include settings: config, resource packs, shaders, options.txt"),
                 );
-                ui.checkbox(&mut st.embed_unknown, "Put mods that are not on Modrinth into the archive");
+                ui.checkbox(&mut st.embed_unknown, tr("Put mods that are not on Modrinth into the archive"));
                 ui.label(muted(
-                    "Worlds, logs and screenshots are not included. Mods from the last option are distributed together with the file: make sure their license allows it.",
+                    tr("Worlds, logs and screenshots are not included. Mods from the last option are distributed together with the file: make sure their license allows it."),
                 ));
                 if st.busy {
                     match &snap {
                         Some(s) => {
-                            ui.label(&s.label);
+                            ui.label(tr_dyn(&s.label));
                             if s.total > 0 {
                                 ui.add(
                                     egui::ProgressBar::new(s.done as f32 / s.total as f32)
@@ -459,19 +495,19 @@ impl App {
                             }
                         }
                         None => {
-                            ui.label("Preparing…");
+                            ui.label(tr("Preparing…"));
                         }
                     }
                 }
                 if let Some((ok, msg, warns, path)) = &st.done {
-                    ui.label(RichText::new(msg).color(if *ok { accent } else { theme::DANGER }));
+                    ui.label(RichText::new(tr_dyn(msg)).color(if *ok { accent } else { theme::DANGER }));
                     if let Some(p) = path {
                         ui.label(muted(p.display().to_string()));
                     }
                     if !warns.is_empty() {
                         egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
                             for w in warns {
-                                ui.label(muted(w.as_str()));
+                                ui.label(muted(tr_dyn(w.as_str())));
                             }
                         });
                     }
@@ -479,14 +515,14 @@ impl App {
                 let has_file = st.done.as_ref().map_or(false, |d| d.3.is_some());
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!st.busy, |ui| {
-                        if accent_btn(ui, "Export", accent).clicked() {
+                        if accent_btn(ui, tr("Export"), accent).clicked() {
                             start = true;
                         }
                     });
-                    if has_file && ui.button("Open folder").clicked() {
+                    if has_file && ui.button(tr("Open folder")).clicked() {
                         open = true;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(tr("Close")).clicked() {
                         close = true;
                     }
                 });
@@ -530,7 +566,7 @@ impl App {
         if remove {
             skin::remove(uuid);
             self.reload_face(ctx, uuid);
-            self.skin_msg = Some((true, "Skin removed".to_string()));
+            self.skin_msg = Some((true, tr("Skin removed").to_string()));
             return;
         }
         let p = self.skin_path_input.clone();
@@ -539,7 +575,7 @@ impl App {
                 self.reload_face(ctx, uuid);
                 self.skin_msg = Some((
                     true,
-                    "Skin applied. It will appear in the game the next time you launch an instance with a mod loader".to_string(),
+                    tr("Skin applied. It will appear in the game the next time you launch an instance with a mod loader").to_string(),
                 ));
             }
             Err(e) => self.skin_msg = Some((false, format!("{e:#}"))),
@@ -592,22 +628,22 @@ impl App {
         let snap = self.import_progress.as_ref().map(|p| p.snapshot());
         let cf_missing = mods::curseforge_key(&self.cfg.settings.curseforge_key).is_empty();
         let (mut check, mut start, mut close) = (false, false, false);
-        egui::Window::new("Import modpack")
+        egui::Window::new(tr("Import modpack"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(580.0)
             .show(ctx, |ui| {
                 ui.label(muted(
-                    "Modrinth (.mrpack) and CurseForge (.zip) modpacks. You can drag the file right into the launcher window.",
+                    tr("Modrinth (.mrpack) and CurseForge (.zip) modpacks. You can drag the file right into the launcher window."),
                 ));
                 ui.horizontal(|ui| {
                     let te = ui.add(
                         TextEdit::singleline(&mut st.path)
-                            .hint_text("Path to the modpack file")
+                            .hint_text(tr("Path to the modpack file"))
                             .desired_width(400.0),
                     );
-                    if ui.button("Check").clicked()
+                    if ui.button(tr("Check")).clicked()
                         || (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         check = true;
@@ -627,30 +663,30 @@ impl App {
                                 format!("{} {}", i.loader.label(), i.loader_version)
                             };
                             ui.label(muted(format!("Minecraft {}  •  {}", i.mc_version, l)));
-                            ui.label(muted(format!(
+                            ui.label(muted(tr_dyn(&format!(
                                 "Files to download: {}  •  format: {}",
                                 i.files,
                                 if i.kind == import::PackKind::Mrpack { "Modrinth" } else { "CurseForge" }
-                            )));
+                            ))));
                         });
                         let blocked = i.kind == import::PackKind::CurseForge && cf_missing;
                         if blocked {
                             ui.label(
-                                RichText::new("CurseForge modpacks need an API key (Settings → Mods).")
+                                RichText::new(tr("CurseForge modpacks need an API key (Settings → Mods)."))
                                     .color(theme::WARN),
                             );
                         }
                         can_start = !blocked && !st.busy && st.done.as_ref().map_or(true, |d| !d.0);
                     }
                     Some(Err(e)) => {
-                        ui.label(RichText::new(e).color(theme::DANGER));
+                        ui.label(RichText::new(tr_dyn(e)).color(theme::DANGER));
                     }
                     None => {}
                 }
                 if st.busy {
                     match &snap {
                         Some(s) => {
-                            ui.label(&s.label);
+                            ui.label(tr_dyn(&s.label));
                             if s.total > 0 {
                                 ui.add(
                                     egui::ProgressBar::new(s.done as f32 / s.total as f32)
@@ -661,27 +697,27 @@ impl App {
                             }
                         }
                         None => {
-                            ui.label("Preparing…");
+                            ui.label(tr("Preparing…"));
                         }
                     }
                 }
                 if let Some((ok, msg, warns)) = &st.done {
-                    ui.label(RichText::new(msg).color(if *ok { accent } else { theme::DANGER }));
+                    ui.label(RichText::new(tr_dyn(msg)).color(if *ok { accent } else { theme::DANGER }));
                     if !warns.is_empty() {
                         egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                             for w in warns {
-                                ui.label(muted(w.as_str()));
+                                ui.label(muted(tr_dyn(w.as_str())));
                             }
                         });
                     }
                 }
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(can_start, |ui| {
-                        if accent_btn(ui, "Import", accent).clicked() {
+                        if accent_btn(ui, tr("Import"), accent).clicked() {
                             start = true;
                         }
                     });
-                    if ui.button("Close").clicked() {
+                    if ui.button(tr("Close")).clicked() {
                         close = true;
                     }
                 });
@@ -738,7 +774,7 @@ impl App {
 
     // ---------- background results ----------
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         if let Some(h) = self.ms_login.clone() {
             match h.state() {
                 msauth::LoginState::Done { name, uuid } => {
@@ -750,7 +786,7 @@ impl App {
                         None => self.cfg.accounts.push(Account::microsoft(&name, &uuid)),
                     }
                     self.cfg.selected_account = Some(uuid);
-                    self.ms_msg = Some((true, format!("Signed in as {name}")));
+                    self.ms_msg = Some((true, tr_dyn(&format!("Signed in as {name}"))));
                     self.ms_login = None;
                     self.dirty = true;
                 }
@@ -766,7 +802,7 @@ impl App {
             self.versions_loading = false;
             match r {
                 Ok(v) => self.versions = v,
-                Err(e) => self.msg = format!("Could not load the version list: {e}"),
+                Err(e) => self.msg = tr_dyn(&format!("Could not load the version list: {e}")),
             }
         }
         if let Some(r) = self.mod_search_slot.take() {
@@ -774,22 +810,23 @@ impl App {
             match r {
                 Ok(v) => {
                     self.mod_msg = if v.is_empty() {
-                        "Nothing found".to_string()
+                        tr("Nothing found").to_string()
                     } else {
-                        format!("Found: {}", v.len())
+                        tr_dyn(&format!("Found: {}", v.len()))
                     };
                     self.mod_results = v;
+                    self.fetch_icons(ctx);
                 }
-                Err(e) => self.mod_msg = format!("Error: {e}"),
+                Err(e) => self.mod_msg = tr_dyn(&format!("Error: {e}")),
             }
         }
         if let Some(r) = self.import_slot.take() {
             self.import_progress = None;
             let done = match r {
                 Ok((inst, warns)) => {
-                    let mut m = format!("Modpack '{}' was imported and selected.", inst.name);
+                    let mut m = tr_dyn(&format!("Modpack '{}' was imported and selected.", inst.name));
                     if !warns.is_empty() {
-                        m.push_str(&format!(" Files that could not be fetched: {}.", warns.len()));
+                        m.push_str(&tr_dyn(&format!(" Files that could not be fetched: {}.", warns.len())));
                     }
                     self.cfg.selected_instance = Some(inst.id.clone());
                     self.cfg.instances.push(inst);
@@ -811,9 +848,9 @@ impl App {
                 st.busy = false;
                 st.done = Some(match r {
                     Ok(res) => {
-                        let mut m = format!("Done. Mods linked via Modrinth: {}", res.from_modrinth);
+                        let mut m = tr_dyn(&format!("Done. Mods linked via Modrinth: {}", res.from_modrinth));
                         if res.embedded > 0 {
-                            m.push_str(&format!(", inside the archive: {}", res.embedded));
+                            m.push_str(&tr_dyn(&format!(", inside the archive: {}", res.embedded)));
                         }
                         m.push('.');
                         (true, m, res.warnings, Some(res.path))
@@ -827,17 +864,53 @@ impl App {
             self.mod_msg = m;
             self.installed_for = None;
         }
+        if let Some(r) = self.mod_update_slot.take() {
+            self.mod_update_busy = false;
+            match r {
+                Ok(v) => {
+                    self.mod_update_msg = if v.is_empty() {
+                        tr("All mods are up to date.").to_string()
+                    } else {
+                        tr_dyn(&format!("Updates available: {}", v.len()))
+                    };
+                    self.mod_updates = v;
+                }
+                Err(e) => self.mod_update_msg = tr_dyn(&format!("Error: {e}")),
+            }
+        }
+        if let Some(r) = self.update_slot.take() {
+            self.update_checking = false;
+            match r {
+                Ok(rel) => {
+                    if updates::is_newer(&rel.tag) {
+                        self.update_msg = Some((true, tr_dyn(&format!("Version {} is available.", rel.tag))));
+                        self.update_info = Some(rel);
+                        self.update_dismissed = false;
+                    } else {
+                        self.update_info = None;
+                        if self.update_manual {
+                            self.update_msg = Some((true, tr("You have the latest version.").to_string()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if self.update_manual {
+                        self.update_msg = Some((false, e));
+                    }
+                }
+            }
+        }
     }
 
     // ---------- actions ----------
 
     fn play(&mut self) {
         let Some(inst) = self.selected_instance().cloned() else {
-            self.msg = "Select an instance".into();
+            self.msg = tr("Select an instance").into();
             return;
         };
         let Some(acc) = self.selected_account().cloned() else {
-            self.msg = "Create an account in the \"Accounts\" tab".into();
+            self.msg = tr("Create an account in the \"Accounts\" tab").into();
             self.tab = Tab::Accounts;
             return;
         };
@@ -902,7 +975,7 @@ impl App {
 
     fn save_form(&mut self, f: &InstanceForm) {
         let name = if f.name.trim().is_empty() {
-            "New instance".to_string()
+            tr("New instance").to_string()
         } else {
             f.name.trim().to_string()
         };
@@ -954,11 +1027,11 @@ impl App {
         let valid = (3..=16).contains(&name.chars().count())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
-            self.msg = "Nickname: 3–16 characters, only Latin letters, digits and \"_\"".into();
+            self.msg = tr("Nickname: 3–16 characters, only Latin letters, digits and \"_\"").into();
             return;
         }
         if self.cfg.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(&name)) {
-            self.msg = "An account with this nickname already exists".into();
+            self.msg = tr("An account with this nickname already exists").into();
             return;
         }
         let acc = Account::offline(&name, if temporary { Some(24 * 3600) } else { None });
@@ -969,41 +1042,148 @@ impl App {
         self.dirty = true;
     }
 
-    fn start_search(&mut self, inst: &Instance) {
+    fn start_search(&mut self, mc: &str, loader: Loader) {
+        let kind = self.content_kind;
         self.mod_busy = true;
-        self.mod_msg = "Searching…".into();
+        self.mod_msg = tr("Searching…").into();
         let http = self.http.clone();
         let slot = self.mod_search_slot.clone();
         let source = self.cfg.settings.mod_source;
         let key = mods::curseforge_key(&self.cfg.settings.curseforge_key);
         let q = self.mod_query.trim().to_string();
-        let (mc, loader) = (inst.mc_version.clone(), inst.loader);
+        let mc = mc.to_string();
         let slot2 = slot.clone();
         net::spawn_guarded(
             move |m| slot2.put(Err(m)),
             move || {
-                let r = mods::search(&http, source, &key, &q, &mc, loader).map_err(|e| format!("{e:#}"));
+                let r = mods::search(&http, source, &key, &q, &mc, loader, kind)
+                    .map_err(|e| format!("{e:#}"));
                 slot.put(r);
             },
         );
     }
 
     fn start_install(&mut self, inst: &Instance, hit: ModHit) {
+        let kind = self.content_kind;
         self.mod_busy = true;
-        self.mod_msg = format!("Installing '{}'…", hit.title);
+        self.mod_msg = tr_dyn(&format!("Installing '{}'…", hit.title));
         let http = self.http.clone();
         let slot = self.mod_msg_slot.clone();
         let key = mods::curseforge_key(&self.cfg.settings.curseforge_key);
-        let (mc, loader, dir) = (inst.mc_version.clone(), inst.loader, inst.mods_dir());
+        let (mc, loader, dir) = (inst.mc_version.clone(), inst.loader, inst.dir().join(kind.folder()));
         let slot2 = slot.clone();
         net::spawn_guarded(
             move |m| slot2.put(m),
             move || {
-                let r = mods::install(&http, hit.source, &key, &hit.id, &mc, loader, &dir);
+                let r = mods::install(&http, hit.source, &key, &hit.id, &mc, loader, &dir, kind);
                 slot.put(match r {
-                    Ok(log) => format!("Installed: {}", log.join(", ")),
-                    Err(e) => format!("Error: {e:#}"),
+                    Ok(log) => tr_dyn(&format!("Installed: {}", log.join(", "))),
+                    Err(e) => tr_dyn(&format!("Error: {e:#}")),
                 });
+            },
+        );
+    }
+
+    /// Downloads a modpack from Modrinth or CurseForge and imports it as a new instance.
+    fn start_pack_install(&mut self, hit: ModHit) {
+        let progress = Progress::new();
+        progress.label(tr_dyn(&format!("Downloading '{}'…", hit.title)));
+        self.import_progress = Some(progress.clone());
+        self.import = Some(ImportState {
+            path: String::new(),
+            info: None,
+            busy: true,
+            done: None,
+        });
+        let http = self.http.clone();
+        let key = mods::curseforge_key(&self.cfg.settings.curseforge_key);
+        let slot = self.import_slot.clone();
+        let (slot2, progress2) = (slot.clone(), progress.clone());
+        let tmp = data_dir().join("downloads");
+        net::spawn_guarded(
+            move |m| {
+                progress2.finish("");
+                slot2.put(Err(m));
+            },
+            move || {
+                let r = mods::download_pack(&http, hit.source, &key, &hit.id, &tmp)
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(|path| {
+                        progress.label(tr("Importing the modpack…"));
+                        let res = import::run(&http, &path, &key, &progress)
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = std::fs::remove_file(&path);
+                        res
+                    });
+                progress.finish("");
+                slot.put(r);
+            },
+        );
+    }
+
+    /// Looks for newer versions of the installed mods (by checksum, on Modrinth).
+    fn start_update_check(&mut self, inst: &Instance) {
+        self.mod_update_busy = true;
+        self.mod_update_msg = tr("Checking for updates…").into();
+        self.mod_updates.clear();
+        let http = self.http.clone();
+        let slot = self.mod_update_slot.clone();
+        let slot2 = slot.clone();
+        let (mc, loader, dir) = (inst.mc_version.clone(), inst.loader, inst.dir().join("mods"));
+        net::spawn_guarded(
+            move |m| slot2.put(Err(m)),
+            move || {
+                let r = modupdate::check(&http, &dir, &mc, loader).map_err(|e| format!("{e:#}"));
+                slot.put(r);
+            },
+        );
+    }
+
+    fn start_apply_updates(&mut self, inst: &Instance, list: Vec<modupdate::Update>) {
+        if list.is_empty() {
+            return;
+        }
+        self.mod_busy = true;
+        self.mod_msg = tr_dyn(&format!("Updating {} mods…", list.len()));
+        self.mod_updates.clear();
+        let http = self.http.clone();
+        let slot = self.mod_msg_slot.clone();
+        let slot2 = slot.clone();
+        let dir = inst.dir().join("mods");
+        net::spawn_guarded(
+            move |m| slot2.put(m),
+            move || {
+                let mut ok = 0usize;
+                let mut failed: Vec<String> = Vec::new();
+                for u in &list {
+                    match modupdate::apply(&http, &dir, u) {
+                        Ok(()) => ok += 1,
+                        Err(e) => failed.push(format!("{}: {e:#}", u.file)),
+                    }
+                }
+                let mut m = tr_dyn(&format!("Updated: {ok}"));
+                if !failed.is_empty() {
+                    m.push_str(&tr_dyn(&format!(". Failed: {}", failed.join("; "))));
+                }
+                slot.put(m);
+            },
+        );
+    }
+
+    /// Asks GitHub for the latest launcher release (only a notice, nothing is installed).
+    fn start_launcher_update_check(&mut self, manual: bool) {
+        self.update_manual = manual;
+        self.update_checking = true;
+        if manual {
+            self.update_msg = None;
+        }
+        let http = self.http.clone();
+        let slot = self.update_slot.clone();
+        let slot2 = slot.clone();
+        net::spawn_guarded(
+            move |m| slot2.put(Err(m)),
+            move || {
+                slot.put(updates::latest(&http).map_err(|e| format!("{e:#}")));
             },
         );
     }
@@ -1028,15 +1208,15 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(RichText::new("Ferrum").size(26.0).strong().color(accent));
-                        ui.label(RichText::new("Minecraft launcher").small().color(theme::muted()));
+                        ui.label(RichText::new(tr("Minecraft launcher")).small().color(theme::muted()));
                     });
                 });
                 ui.add_space(22.0);
                 for (tab, icon, label) in [
-                    (Tab::Instances, Icon::Grid, "Instances"),
-                    (Tab::Mods, Icon::Download, "Mods"),
-                    (Tab::Accounts, Icon::User, "Accounts"),
-                    (Tab::Settings, Icon::Sliders, "Settings"),
+                    (Tab::Instances, Icon::Grid, tr("Instances")),
+                    (Tab::Mods, Icon::Download, tr("Content")),
+                    (Tab::Accounts, Icon::User, tr("Accounts")),
+                    (Tab::Settings, Icon::Sliders, tr("Settings")),
                 ] {
                     if nav_item(ui, icon, label, self.tab == tab, accent).clicked() {
                         self.tab = tab;
@@ -1049,7 +1229,7 @@ impl App {
                             .fill(theme::card())
                             .rounding(theme::round(14.0))
                             .inner_margin(Margin::same(10.0))
-                            .stroke(Stroke::new(1.0_f32, theme::border()))
+                            .stroke(Stroke::new(1.0, theme::border()))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1102,12 +1282,12 @@ impl App {
                     ui.vertical(|ui| match snap {
                         Some(s) if s.error.is_some() => {
                             ui.label(
-                                RichText::new("Launch failed — see the error window for details")
+                                RichText::new(tr("Launch failed — see the error window for details"))
                                     .color(theme::DANGER),
                             );
                         }
                         Some(s) if s.busy || s.running => {
-                            ui.label(RichText::new(&s.label).strong().size(16.0));
+                            ui.label(RichText::new(tr_dyn(&s.label)).strong().size(16.0));
                             if s.busy && s.total > 0 {
                                 ui.add(
                                     egui::ProgressBar::new(s.done as f32 / s.total as f32)
@@ -1121,27 +1301,27 @@ impl App {
                             match &info {
                                 Some((t, ram)) => {
                                     ui.label(RichText::new(t).size(17.0).strong());
-                                    ui.label(muted(format!(
+                                    ui.label(muted(tr_dyn(&format!(
                                         "Memory: {:.1} GB",
                                         *ram as f32 / 1024.0
-                                    )));
+                                    ))));
                                 }
                                 None => {
-                                    ui.label(muted("Create or select an instance"));
+                                    ui.label(muted(tr("Create or select an instance")));
                                 }
                             }
                             if !self.msg.is_empty() {
-                                ui.label(RichText::new(&self.msg).color(theme::WARN));
+                                ui.label(RichText::new(tr_dyn(&self.msg)).color(theme::WARN));
                             }
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (text, enabled) = if running {
-                            ("Game running", false)
+                            (tr("Game running"), false)
                         } else if busy {
-                            ("Preparing…", false)
+                            (tr("Preparing…"), false)
                         } else {
-                            ("Play", true)
+                            (tr("Play"), true)
                         };
                         if play_button(ui, text, enabled, accent).clicked() {
                             play = true;
@@ -1206,6 +1386,36 @@ impl App {
                 mesh.add_triangle(0, 2, 3);
                 ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(mesh));
 
+                // a newer launcher version exists on GitHub
+                if !self.update_dismissed {
+                    if let Some(rel) = self.update_info.clone() {
+                        let (mut open, mut later) = (false, false);
+                        card_frame(false, accent).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(tr_dyn(&format!("A new launcher version is available: {}", rel.tag)))
+                                        .color(theme::text()),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button(tr("Later")).clicked() {
+                                        later = true;
+                                    }
+                                    if accent_btn(ui, tr("Open the release page"), accent).clicked() {
+                                        open = true;
+                                    }
+                                });
+                            });
+                        });
+                        if open {
+                            open_url(&rel.url);
+                        }
+                        if later {
+                            self.update_dismissed = true;
+                        }
+                    }
+                }
+
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
@@ -1225,25 +1435,25 @@ impl App {
         let mut import_clicked = false;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Instances").size(32.0).color(theme::text()));
+                ui.label(RichText::new(tr("Instances")).size(32.0).color(theme::text()));
                 ui.label(muted(if self.cfg.instances.is_empty() {
-                    "Create your first instance: game version, mod loader, memory".to_string()
+                    tr("Create your first instance: game version, mod loader, memory").to_string()
                 } else {
                     {
                         let total: u64 = self.cfg.instances.iter().map(|i| i.playtime_secs).sum();
-                        let mut t = format!("Total: {}. Select an instance and press \"Play\"", self.cfg.instances.len());
+                        let mut t = tr_dyn(&format!("Total: {}. Select an instance and press \"Play\"", self.cfg.instances.len()));
                         if total > 0 {
-                            t.push_str(&format!("  •  played {}", fmt_playtime(total)));
+                            t.push_str(&tr_dyn(&format!("  •  played {}", fmt_playtime(total))));
                         }
                         t
                     }
                 }));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if accent_btn(ui, "+  New instance", accent).clicked() {
+                if accent_btn(ui, tr("+  New instance"), accent).clicked() {
                     new_clicked = true;
                 }
-                if ui.button("Import").clicked() {
+                if ui.button(tr("Import")).clicked() {
                     import_clicked = true;
                 }
             });
@@ -1256,23 +1466,23 @@ impl App {
             let busy_this = self.is_busy_with(&inst.id);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&inst.name).size(16.0).color(theme::text()));
-                ui.label(muted(format!(
+                ui.label(muted(tr_dyn(&format!(
                     "played {}  •  launches {}",
                     fmt_playtime(inst.playtime_secs),
                     inst.launches
-                )));
-                if ui.button("Edit").clicked() {
+                ))));
+                if ui.button(tr("Edit")).clicked() {
                     edit = Some(inst.clone());
                 }
-                if ui.button("Open folder").clicked() {
+                if ui.button(tr("Open folder")).clicked() {
                     open_path(&inst.dir());
                 }
-                if ui.button("Export").clicked() {
+                if ui.button(tr("Export")).clicked() {
                     export_req = Some(inst.clone());
                 }
                 if ui
-                    .add_enabled(!busy_this, egui::Button::new("Delete"))
-                    .on_disabled_hover_text("The instance is being launched or the game is running in it")
+                    .add_enabled(!busy_this, egui::Button::new(tr("Delete")))
+                    .on_disabled_hover_text(tr("The instance is being launched or the game is running in it"))
                     .clicked()
                 {
                     self.confirm_delete = Some(inst.id.clone());
@@ -1329,9 +1539,9 @@ impl App {
         let mut keep = true;
         let mut save = false;
         let title = if form.editing.is_some() {
-            "Edit instance"
+            tr("Edit instance")
         } else {
-            "New instance"
+            tr("New instance")
         };
         egui::Window::new(title)
             .collapsible(false)
@@ -1342,15 +1552,15 @@ impl App {
                     .num_columns(2)
                     .spacing([16.0, 12.0])
                     .show(ui, |ui| {
-                        ui.label("Name");
+                        ui.label(tr("Name"));
                         ui.add(
                             TextEdit::singleline(&mut form.name)
-                                .hint_text("For example, \"Survival with tech mods\"")
+                                .hint_text(tr("For example, \"Survival with tech mods\""))
                                 .desired_width(320.0),
                         );
                         ui.end_row();
 
-                        ui.label("Game version");
+                        ui.label(tr("Game version"));
                         ui.vertical(|ui| {
                             if self.versions.is_empty() {
                                 ui.add(
@@ -1359,9 +1569,9 @@ impl App {
                                         .desired_width(140.0),
                                 );
                                 ui.label(muted(if self.versions_loading {
-                                    "Loading the version list…"
+                                    tr("Loading the version list…")
                                 } else {
-                                    "Version list unavailable — enter the number manually"
+                                    tr("Version list unavailable — enter the number manually")
                                 }));
                             } else {
                                 let snaps = form.snapshots;
@@ -1377,12 +1587,12 @@ impl App {
                                             ui.selectable_value(&mut form.mc, v.id.clone(), v.id.as_str());
                                         }
                                     });
-                                ui.checkbox(&mut form.snapshots, "Show snapshots");
+                                ui.checkbox(&mut form.snapshots, tr("Show snapshots"));
                             }
                         });
                         ui.end_row();
 
-                        ui.label("Mod loader");
+                        ui.label(tr("Mod loader"));
                         ui.horizontal(|ui| {
                             for l in Loader::ALL {
                                 ui.selectable_value(&mut form.loader, l, l.label());
@@ -1390,54 +1600,54 @@ impl App {
                         });
                         ui.end_row();
 
-                        ui.label("Loader version");
+                        ui.label(tr("Loader version"));
                         ui.add(
                             TextEdit::singleline(&mut form.loader_ver)
-                                .hint_text("empty — pick the latest")
+                                .hint_text(tr("empty — pick the latest"))
                                 .desired_width(320.0),
                         );
                         ui.end_row();
 
-                        ui.label("Memory (RAM)");
+                        ui.label(tr("Memory (RAM)"));
                         ui.vertical(|ui| {
                             ui.checkbox(
                                 &mut form.custom_ram,
-                                format!(
+                                tr_dyn(&format!(
                                     "Custom for this instance (default {:.1} GB)",
                                     default_ram as f32 / 1024.0
-                                ),
+                                )),
                             );
                             if form.custom_ram {
                                 ui.add(
                                     egui::Slider::new(&mut form.ram_mb, 1024..=max_ram)
                                         .step_by(256.0)
-                                        .suffix(" MB"),
+                                        .suffix(tr(" MB")),
                                 );
                             }
                         });
                         ui.end_row();
 
-                        ui.label("JVM arguments");
+                        ui.label(tr("JVM arguments"));
                         ui.add(
                             TextEdit::singleline(&mut form.jvm)
-                                .hint_text("in addition to the global ones")
+                                .hint_text(tr("in addition to the global ones"))
                                 .desired_width(320.0),
                         );
                         ui.end_row();
 
-                        ui.label("Optimization");
+                        ui.label(tr("Optimization"));
                         ui.checkbox(
                             &mut form.auto_perf,
-                            "Install automatically: Sodium (Fabric, Quilt, NeoForge) or OptiFine (Forge)",
+                            tr("Install automatically: Sodium (Fabric, Quilt, NeoForge) or OptiFine (Forge)"),
                         );
                         ui.end_row();
                     });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if accent_btn(ui, "Save", accent).clicked() {
+                    if accent_btn(ui, tr("Save"), accent).clicked() {
                         save = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         keep = false;
                     }
                 });
@@ -1460,26 +1670,26 @@ impl App {
             return;
         };
         let (mut yes, mut no) = (false, false);
-        egui::Window::new("Delete instance?")
+        egui::Window::new(tr("Delete instance?"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!(
+                ui.label(tr_dyn(&format!(
                     "'{}' will be deleted together with its mods, worlds and settings.",
                     inst.name
-                ));
+                )));
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Delete").color(Color32::WHITE))
+                            egui::Button::new(RichText::new(tr("Delete")).color(Color32::WHITE))
                                 .fill(theme::DANGER),
                         )
                         .clicked()
                     {
                         yes = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         no = true;
                     }
                 });
@@ -1502,21 +1712,22 @@ impl App {
             return;
         };
         let mut close = false;
-        egui::Window::new("Launch error")
+        egui::Window::new(tr("Launch error"))
             .collapsible(false)
             .resizable(true)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(580.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    let mut text: &str = &err;
+                    let translated = tr_dyn(&err);
+                    let mut text: &str = &translated;
                     ui.add(TextEdit::multiline(&mut text).desired_width(f32::INFINITY));
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Open logs folder").clicked() {
+                    if ui.button(tr("Open logs folder")).clicked() {
                         open_path(&logs_dir());
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(tr("Close")).clicked() {
                         close = true;
                     }
                 });
@@ -1538,22 +1749,22 @@ impl App {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add(egui::Image::new((icon_id, vec2(80.0, 80.0))));
-                    ui.heading("Welcome to Ferrum Launcher");
-                    ui.label(muted("Read and accept the terms of use before you start."));
+                    ui.heading(tr("Welcome to Ferrum Launcher"));
+                    ui.label(muted(tr("Read and accept the terms of use before you start.")));
                     ui.add_space(6.0);
                     card_frame(false, accent).show(ui, |ui| {
                         ui.set_width(740.0);
                         egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                            ui.label(terms::TERMS_TEXT);
+                            ui.label(i18n::terms_text());
                         });
                     });
-                    ui.checkbox(&mut self.terms_checked, "I have read the agreement and accept its terms");
+                    ui.checkbox(&mut self.terms_checked, tr("I have read the agreement and accept its terms"));
                     ui.add_enabled_ui(self.terms_checked, |ui| {
-                        if accent_btn(ui, "Accept and continue", accent).clicked() {
+                        if accent_btn(ui, tr("Accept and continue"), accent).clicked() {
                             accept = true;
                         }
                     });
-                    if ui.button("Decline and exit").clicked() {
+                    if ui.button(tr("Decline and exit")).clicked() {
                         decline = true;
                     }
                 });
@@ -1570,29 +1781,68 @@ impl App {
     // ---------- “Mods” page ----------
 
     fn page_mods(&mut self, ui: &mut egui::Ui) {
+        use crate::mods::Kind;
         let accent = self.accent();
-        ui.heading("Mods");
-        let Some(inst) = self.selected_instance().cloned() else {
-            ui.label(muted("First select an instance on the \"Instances\" tab."));
-            return;
-        };
-        if inst.loader == Loader::Vanilla {
-            ui.label(muted(format!(
-                "Instance '{}' has no mod loader. Open \"Instances\" → \"Edit\" and choose Fabric, Quilt, Forge or NeoForge.",
-                inst.name
-            )));
-            return;
+        ui.heading(tr("Content"));
+
+        // what to look for: mods, resource packs, shaders or whole modpacks
+        let mut kind_changed = false;
+        ui.horizontal(|ui| {
+            ui.label(tr("Type:"));
+            for k in [Kind::Mod, Kind::ResourcePack, Kind::Shader, Kind::Modpack] {
+                if ui
+                    .selectable_value(&mut self.content_kind, k, tr(k.label()))
+                    .changed()
+                {
+                    kind_changed = true;
+                }
+            }
+        });
+        if kind_changed {
+            self.mod_results.clear();
+            self.mod_msg.clear();
+            self.mod_updates.clear();
+            self.mod_update_msg.clear();
+            self.installed_for = None;
         }
-        ui.label(muted(format!(
-            "Instance '{}': Minecraft {}, {}",
-            inst.name,
-            inst.mc_version,
-            inst.loader.label()
-        )));
+        let kind = self.content_kind;
+        let inst_opt = self.selected_instance().cloned();
+        let (mc, loader) = match &inst_opt {
+            Some(i) => (i.mc_version.clone(), i.loader),
+            None => (String::new(), Loader::Vanilla),
+        };
+        if kind == Kind::Modpack {
+            ui.label(muted(
+                tr("A modpack is installed as a new instance with its own mods and settings."),
+            ));
+        } else {
+            let Some(inst) = &inst_opt else {
+                ui.label(muted(tr("First select an instance on the \"Instances\" tab.")));
+                return;
+            };
+            if kind == Kind::Mod && inst.loader == Loader::Vanilla {
+                ui.label(muted(tr_dyn(&format!(
+                    "Instance '{}' has no mod loader. Open \"Instances\" → \"Edit\" and choose Fabric, Quilt, Forge or NeoForge.",
+                    inst.name
+                ))));
+                return;
+            }
+            ui.label(muted(tr_dyn(&format!(
+                "Instance '{}': Minecraft {}, {}",
+                inst.name,
+                inst.mc_version,
+                inst.loader.label()
+            ))));
+            if kind == Kind::Shader {
+                ui.label(muted(
+                    tr("Shaders need the Iris mod (Fabric, Quilt, NeoForge) or OptiFine (Forge) in the instance."),
+                ));
+            }
+        }
 
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label("Source:");
+            ui.label(tr("Source:"));
             for s in [ModSource::Modrinth, ModSource::CurseForge] {
                 if ui
                     .selectable_value(&mut self.cfg.settings.mod_source, s, s.label())
@@ -1613,23 +1863,29 @@ impl App {
         if cf_missing {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("CurseForge needs an API key (free, console.curseforge.com).")
+                    RichText::new(tr("CurseForge needs an API key (free, console.curseforge.com)."))
                         .color(theme::WARN),
                 );
-                if ui.button("Open settings").clicked() {
+                if ui.button(tr("Open settings")).clicked() {
                     self.tab = Tab::Settings;
                 }
             });
         }
 
+        let hint = match kind {
+            Kind::Mod => tr("Mod name: sodium, jei, create…"),
+            Kind::ResourcePack => tr("Resource pack: faithful, fresh animations…"),
+            Kind::Shader => tr("Shader: complementary, bsl, rethinking voxels…"),
+            Kind::Modpack => tr("Modpack: fabulously optimized, all the mods…"),
+        };
         let mut go = false;
         ui.horizontal(|ui| {
             let te = ui.add(
                 TextEdit::singleline(&mut self.mod_query)
-                    .hint_text("Mod name: sodium, jei, create…")
+                    .hint_text(hint)
                     .desired_width(380.0),
             );
-            if accent_btn(ui, "Search", accent).clicked() {
+            if accent_btn(ui, tr("Search"), accent).clicked() {
                 go = true;
             }
             if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1637,96 +1893,205 @@ impl App {
             }
         });
         if go && !self.mod_busy && !cf_missing {
-            self.start_search(&inst);
+            self.start_search(&mc, loader);
         }
         if !self.mod_msg.is_empty() {
-            ui.label(muted(self.mod_msg.clone()));
+            ui.label(muted(tr_dyn(&self.mod_msg)));
         }
 
         // search results
+        let pack_busy = self.import.as_ref().map_or(false, |s| s.busy);
         let hits = self.mod_results.clone();
+        let mut install_hit: Option<ModHit> = None;
         for hit in hits {
+            let icon = hit
+                .icon_url
+                .as_ref()
+                .and_then(|u| self.mod_icons.get(u))
+                .map(|t| t.id());
             card_frame(false, accent).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&hit.title).size(16.0).strong());
-                    ui.label(muted(format!(
-                        "{}  •  {} downloads",
-                        hit.author,
-                        fmt_num(hit.downloads)
-                    )));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let b = egui::Button::new(
-                            RichText::new("Install").color(theme::on_accent(accent)),
-                        )
-                        .fill(accent);
-                        if ui.add_enabled(!self.mod_busy, b).clicked() {
-                            self.start_install(&inst, hit.clone());
-                        }
+                    mod_icon(ui, &hit.title, icon, 48.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&hit.title).size(16.0).strong());
+                            ui.label(muted(tr_dyn(&format!(
+                                "{}  •  {} downloads",
+                                hit.author,
+                                fmt_num(hit.downloads)
+                            ))));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let b = egui::Button::new(
+                                    RichText::new(tr("Install")).color(theme::on_accent(accent)),
+                                )
+                                .fill(accent);
+                                if ui.add_enabled(!self.mod_busy && !pack_busy, b).clicked() {
+                                    install_hit = Some(hit.clone());
+                                }
+                            });
+                        });
+                        let d: String = hit.description.chars().take(180).collect();
+                        ui.label(muted(d));
                     });
                 });
-                let d: String = hit.description.chars().take(180).collect();
-                ui.label(muted(d));
             });
         }
-
-        // installed mods
-        if self.installed_for.as_deref() != Some(inst.id.as_str()) {
-            self.installed = mods::list_installed(&inst.mods_dir());
-            self.installed_for = Some(inst.id.clone());
-        }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Installed mods ({})", self.installed.len()))
-                    .size(18.0)
-                    .strong(),
-            );
-            if ui.button("Mods folder").clicked() {
-                open_path(&inst.mods_dir());
+        if let Some(h) = install_hit {
+            match &inst_opt {
+                Some(i) if kind != Kind::Modpack => self.start_install(i, h),
+                _ => self.start_pack_install(h),
             }
-            if ui.button("Refresh").clicked() {
+        }
+
+        // installed files (a modpack becomes an instance, so there is nothing to list)
+        let Some(inst) = &inst_opt else {
+            return;
+        };
+        if kind == Kind::Modpack {
+            return;
+        }
+        let dir = inst.dir().join(kind.folder());
+        let cache_key = format!("{}:{}", inst.id, kind.folder());
+        if self.installed_for.as_deref() != Some(cache_key.as_str()) {
+            self.installed = mods::list_installed(&dir, kind.exts());
+            self.installed_for = Some(cache_key);
+        }
+        let n = self.installed.len();
+        let (title, folder_btn, empty_msg) = match kind {
+            Kind::ResourcePack => (
+                tr_dyn(&format!("Installed resource packs ({})", n)),
+                tr("Resource packs folder"),
+                tr("No resource packs yet. Find one with the search above."),
+            ),
+            Kind::Shader => (
+                tr_dyn(&format!("Installed shaders ({})", n)),
+                tr("Shaders folder"),
+                tr("No shaders yet. Find one with the search above."),
+            ),
+            _ => (
+                tr_dyn(&format!("Installed mods ({})", n)),
+                tr("Mods folder"),
+                tr("No mods yet. Find one with the search above."),
+            ),
+        };
+        ui.add_space(14.0);
+        let (mut check_updates, mut update_all) = (false, false);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(18.0).strong());
+            if ui.button(folder_btn).clicked() {
+                open_path(&dir);
+            }
+            if ui.button(tr("Refresh")).clicked() {
                 self.installed_for = None;
             }
+            if kind == Kind::Mod {
+                ui.add_enabled_ui(!self.mod_update_busy && !self.mod_busy, |ui| {
+                    if ui.button(tr("Check for updates")).clicked() {
+                        check_updates = true;
+                    }
+                });
+                if !self.mod_updates.is_empty() {
+                    let label = tr_dyn(&format!("Update all ({})", self.mod_updates.len()));
+                    ui.add_enabled_ui(!self.mod_busy, |ui| {
+                        if accent_btn(ui, &label, accent).clicked() {
+                            update_all = true;
+                        }
+                    });
+                }
+            }
         });
+        if !self.mod_update_msg.is_empty() {
+            ui.label(muted(tr_dyn(&self.mod_update_msg)));
+        }
         let list = self.installed.clone();
-        let mut action: Option<(InstalledMod, bool)> = None; // (mod, true = remove)
+        let updates = self.mod_updates.clone();
+        let mut action: Option<(InstalledMod, bool)> = None; // (file, true = remove)
+        let mut single_update: Option<modupdate::Update> = None;
         for m in &list {
+            let upd = updates.iter().find(|u| u.file == m.file).cloned();
             ui.horizontal(|ui| {
                 let color = if m.enabled { theme::text() } else { theme::muted() };
                 ui.label(RichText::new(m.file.trim_end_matches(".disabled")).color(color));
                 if !m.enabled {
-                    ui.label(muted("(disabled)"));
+                    ui.label(muted(tr("(disabled)")));
+                }
+                if let Some(u) = &upd {
+                    ui.label(RichText::new(format!("→ {}", u.new_file)).color(accent));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Delete").clicked() {
+                    if ui.button(tr("Delete")).clicked() {
                         action = Some((m.clone(), true));
                     }
-                    if ui.button(if m.enabled { "Disable" } else { "Enable" }).clicked() {
+                    if ui.button(if m.enabled { tr("Disable") } else { tr("Enable") }).clicked() {
                         action = Some((m.clone(), false));
+                    }
+                    if let Some(u) = &upd {
+                        if ui
+                            .add_enabled(!self.mod_busy, egui::Button::new(tr("Update")))
+                            .clicked()
+                        {
+                            single_update = Some(u.clone());
+                        }
                     }
                 });
             });
         }
         if let Some((m, delete)) = action {
             if delete {
-                mods::remove(&inst.mods_dir(), &m);
+                mods::remove(&dir, &m);
             } else {
-                mods::toggle(&inst.mods_dir(), &m);
+                mods::toggle(&dir, &m);
             }
             self.installed_for = None;
         }
+        if check_updates {
+            self.start_update_check(inst);
+        }
+        if update_all {
+            let all = self.mod_updates.clone();
+            self.start_apply_updates(inst, all);
+        }
+        if let Some(u) = single_update {
+            self.start_apply_updates(inst, vec![u]);
+        }
         if list.is_empty() {
-            ui.label(muted("No mods yet. Find one with the search above."));
+            ui.label(muted(empty_msg));
         }
     }
 
     // ---------- “Accounts” page ----------
 
+    /// Starts downloading the icons of the search results that are not loaded yet.
+    fn fetch_icons(&mut self, ctx: &egui::Context) {
+        if self.mod_icons.len() > 300 {
+            self.mod_icons.clear();
+            self.mod_icon_requested.clear();
+        }
+        let mut urls = Vec::new();
+        for h in &self.mod_results {
+            if let Some(u) = &h.icon_url {
+                if icons::allowed_url(u) && self.mod_icon_requested.insert(u.clone()) {
+                    urls.push(u.clone());
+                }
+            }
+        }
+        icons::fetch(self.http.clone(), urls, self.icon_inbox.clone(), ctx.clone());
+    }
+
+    /// Turns the icons that arrived from the background threads into textures.
+    fn poll_icons(&mut self, ctx: &egui::Context) {
+        for (url, img) in self.icon_inbox.drain() {
+            let t = ctx.load_texture(format!("mod-icon-{url}"), img, egui::TextureOptions::LINEAR);
+            self.mod_icons.insert(url, t);
+        }
+    }
+
     fn start_ms_login(&mut self) {
         let cid = msauth::client_id(&self.cfg.settings.ms_client_id);
         if !msauth::valid_client_id(&cid) {
-            self.ms_msg = Some((false, "Enter a valid application (client) ID first.".to_string()));
+            self.ms_msg = Some((false, tr("Enter a valid application (client) ID first.").to_string()));
             return;
         }
         self.ms_msg = None;
@@ -1742,18 +2107,18 @@ impl App {
         let (mut start, mut cancel) = (false, false);
         card_frame(false, accent).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Microsoft account").size(17.0).strong().color(theme::text()));
+            ui.label(RichText::new(tr("Microsoft account")).size(17.0).strong().color(theme::text()));
             ui.label(muted(
-                "Sign in with your licensed Minecraft account to play on online-mode servers. You sign in on Microsoft's own page: the launcher never sees your password.",
+                tr("Sign in with your licensed Minecraft account to play on online-mode servers. You sign in on Microsoft's own page: the launcher never sees your password."),
             ));
             ui.add_space(6.0);
             match &state {
                 None => {
-                    egui::CollapsingHeader::new("Application (client) ID")
+                    egui::CollapsingHeader::new(tr("Application (client) ID"))
                         .default_open(!cid_ok)
                         .show(ui, |ui| {
                             ui.label(muted(
-                                "One-time setup: the ID of an Azure application that Mojang has approved. See README → Microsoft sign-in.",
+                                tr("One-time setup: the ID of an Azure application that Mojang has approved. See README → Microsoft sign-in."),
                             ));
                             let changed = ui
                                 .add(
@@ -1766,35 +2131,35 @@ impl App {
                                 self.dirty = true;
                             }
                             if builtin {
-                                ui.label(muted("Using the application ID built into this build."));
+                                ui.label(muted(tr("Using the application ID built into this build.")));
                             } else if !cid.is_empty() && !cid_ok {
                                 ui.label(
-                                    RichText::new("This does not look like an application ID (a GUID like 00000000-0000-0000-0000-000000000000).")
+                                    RichText::new(tr("This does not look like an application ID (a GUID like 00000000-0000-0000-0000-000000000000)."))
                                         .color(theme::WARN),
                                 );
                             }
                         });
                     ui.add_space(4.0);
                     let r = ui
-                        .add_enabled_ui(cid_ok, |ui| accent_btn(ui, "Sign in with Microsoft", accent))
+                        .add_enabled_ui(cid_ok, |ui| accent_btn(ui, tr("Sign in with Microsoft"), accent))
                         .inner;
                     if r.clicked() {
                         start = true;
                     }
                     if let Some((ok, m)) = &self.ms_msg {
-                        ui.label(RichText::new(m).color(if *ok { accent } else { theme::DANGER }));
+                        ui.label(RichText::new(tr_dyn(m)).color(if *ok { accent } else { theme::DANGER }));
                     }
                 }
                 Some(msauth::LoginState::Waiting { user_code, url, expires_at }) => {
-                    ui.label("1. Open this page in your browser:");
+                    ui.label(tr("1. Open this page in your browser:"));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(url).color(accent));
-                        if ui.button("Open page").clicked() {
+                        if ui.button(tr("Open page")).clicked() {
                             open_url(url);
                         }
                     });
                     ui.add_space(4.0);
-                    ui.label("2. Enter this code and finish the sign-in:");
+                    ui.label(tr("2. Enter this code and finish the sign-in:"));
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(user_code)
@@ -1803,34 +2168,34 @@ impl App {
                                 .monospace()
                                 .color(theme::text()),
                         );
-                        if ui.button("Copy code").clicked() {
+                        if ui.button(tr("Copy code")).clicked() {
                             let code = user_code.clone();
                             ui.ctx().output_mut(|o| o.copied_text = code);
                         }
                     });
                     let left = expires_at.saturating_sub(now());
-                    ui.label(muted(format!(
+                    ui.label(muted(tr_dyn(&format!(
                         "Waiting for you to finish… the code expires in {}:{:02}",
                         left / 60,
                         left % 60
-                    )));
+                    ))));
                 }
                 Some(msauth::LoginState::Finishing) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Signing in to Minecraft…");
+                        ui.label(tr("Signing in to Minecraft…"));
                     });
                 }
                 Some(_) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Contacting Microsoft…");
+                        ui.label(tr("Contacting Microsoft…"));
                     });
                 }
             }
             if state.is_some() {
                 ui.add_space(4.0);
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     cancel = true;
                 }
             }
@@ -1848,26 +2213,26 @@ impl App {
     fn page_accounts(&mut self, ui: &mut egui::Ui) {
         let accent = self.accent();
         let ctx = ui.ctx().clone();
-        ui.heading("Accounts");
+        ui.heading(tr("Accounts"));
         self.ms_block(ui, accent);
         ui.add_space(12.0);
-        ui.label(RichText::new("Offline account").size(17.0).strong().color(theme::text()));
+        ui.label(RichText::new(tr("Offline account")).size(17.0).strong().color(theme::text()));
         ui.label(muted(
-            "Offline accounts work in singleplayer and on servers with online-mode=false. Licensed servers don't let them in.",
+            tr("Offline accounts work in singleplayer and on servers with online-mode=false. Licensed servers don't let them in."),
         ));
         let (mut add, mut add_temp) = (false, false);
         ui.horizontal(|ui| {
             let te = ui.add(
                 TextEdit::singleline(&mut self.nick)
-                    .hint_text("Nickname: Latin letters, digits, _")
+                    .hint_text(tr("Nickname: Latin letters, digits, _"))
                     .desired_width(260.0),
             );
-            if accent_btn(ui, "Add", accent).clicked()
+            if accent_btn(ui, tr("Add"), accent).clicked()
                 || (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
                 add = true;
             }
-            if ui.button("Temporary (24 hours)").clicked() {
+            if ui.button(tr("Temporary (24 hours)")).clicked() {
                 add_temp = true;
             }
         });
@@ -1878,7 +2243,7 @@ impl App {
             self.add_account(true);
         }
         if !self.msg.is_empty() && self.tab == Tab::Accounts {
-            ui.label(RichText::new(self.msg.clone()).color(theme::WARN));
+            ui.label(RichText::new(tr_dyn(&self.msg)).color(theme::WARN));
         }
         ui.add_space(6.0);
 
@@ -1900,24 +2265,24 @@ impl App {
                         let kind = match a.expires_at {
                             Some(e) => {
                                 let s = e.saturating_sub(now());
-                                format!("temporary, {}h {}m left", s / 3600, (s % 3600) / 60)
+                                tr_dyn(&format!("temporary, {}h {}m left", s / 3600, (s % 3600) / 60))
                             }
                             None => account_kind(a),
                         };
                         ui.label(muted(kind));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Delete").clicked() {
+                        if ui.button(tr("Delete")).clicked() {
                             del = Some(a.uuid.clone());
                         }
                         // the skin of a Microsoft account is changed on minecraft.net, not here
-                        if !a.microsoft && ui.button("Skin").clicked() {
+                        if !a.microsoft && ui.button(tr("Skin")).clicked() {
                             toggle_skin = Some(a.uuid.clone());
                         }
-                        if ui.button("Avatar").clicked() {
+                        if ui.button(tr("Avatar")).clicked() {
                             toggle_avatar = Some(a.uuid.clone());
                         }
-                        if !selected && ui.button("Select").clicked() {
+                        if !selected && ui.button(tr("Select")).clicked() {
                             sel = Some(a.uuid.clone());
                         }
                     });
@@ -1926,9 +2291,9 @@ impl App {
             if self.avatar_edit.as_deref() == Some(a.uuid.as_str()) {
                 card_frame(false, accent).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Account avatar").size(16.0).color(theme::text()));
+                    ui.label(RichText::new(tr("Account avatar")).size(16.0).color(theme::text()));
                     ui.label(muted(
-                        "Pick a head for this account. It is shown in the launcher only. \"Auto\" uses the face of the account's skin, or the first letter of the nickname.",
+                        tr("Pick a head for this account. It is shown in the launcher only. \"Auto\" uses the face of the account's skin, or the first letter of the nickname."),
                     ));
                     ui.add_space(4.0);
                     // an id that is not in the list (e.g. from another version) counts as "Auto"
@@ -1938,7 +2303,7 @@ impl App {
                         .filter(|id| avatar::PRESETS.iter().any(|p| p.id == *id));
                     ui.horizontal_wrapped(|ui| {
                         let auto_face = self.faces.get(&a.uuid).map(|t| t.id());
-                        if avatar_tile(ui, auto_face, &a.name, "Auto", current.is_none(), accent).clicked() {
+                        if avatar_tile(ui, auto_face, &a.name, tr("Auto"), current.is_none(), accent).clicked() {
                             avatar_pick = Some((a.uuid.clone(), None));
                         }
                         for p in avatar::PRESETS {
@@ -1954,26 +2319,26 @@ impl App {
             if !a.microsoft && self.skin_edit.as_deref() == Some(a.uuid.as_str()) {
                 card_frame(false, accent).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Account skin").size(16.0).color(theme::text()));
-                    ui.label(muted(skin::SKIN_RULES));
+                    ui.label(RichText::new(tr("Account skin")).size(16.0).color(theme::text()));
+                    ui.label(muted(tr(skin::SKIN_RULES)));
                     ui.label(muted(
-                        "In the game the skin is shown by the CustomSkinLoader mod; the launcher installs it itself. Requires an instance with Fabric, Quilt, Forge or NeoForge.",
+                        tr("In the game the skin is shown by the CustomSkinLoader mod; the launcher installs it itself. Requires an instance with Fabric, Quilt, Forge or NeoForge."),
                     ));
                     ui.horizontal(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut self.skin_path_input)
-                                .hint_text("Path to a PNG or drag the file into the window")
+                                .hint_text(tr("Path to a PNG or drag the file into the window"))
                                 .desired_width(420.0),
                         );
-                        if ui.button("Apply").clicked() {
+                        if ui.button(tr("Apply")).clicked() {
                             skin_action = Some((a.uuid.clone(), false));
                         }
-                        if skin::has(&a.uuid) && ui.button("Remove skin").clicked() {
+                        if skin::has(&a.uuid) && ui.button(tr("Remove skin")).clicked() {
                             skin_action = Some((a.uuid.clone(), true));
                         }
                     });
                     if let Some((ok, m)) = &self.skin_msg {
-                        ui.label(RichText::new(m).color(if *ok { accent } else { theme::DANGER }));
+                        ui.label(RichText::new(tr_dyn(m)).color(if *ok { accent } else { theme::DANGER }));
                     }
                 });
             }
@@ -2009,110 +2374,110 @@ impl App {
             self.dirty = true;
         }
         if accounts.is_empty() {
-            ui.label(muted("No accounts yet. Enter a nickname or create a temporary one with one click."));
+            ui.label(muted(tr("No accounts yet. Enter a nickname or create a temporary one with one click.")));
         }
     }
 
     // ---------- “Settings” page ----------
 
     fn page_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
+        ui.heading(tr("Settings"));
         let max_ram = self.sys_ram_mb.max(4096);
         let sys = self.sys_ram_mb;
         let mut ch = false;
         let accent_now = self.accent();
         let ctx = ui.ctx().clone();
 
-        section(ui, "Game", |ui| {
+        section(ui, tr("Game"), |ui| {
             let s = &mut self.cfg.settings;
-            ui.label("Default memory");
+            ui.label(tr("Default memory"));
             ch |= ui
-                .add(egui::Slider::new(&mut s.ram_mb, 1024..=max_ram).step_by(256.0).suffix(" MB"))
+                .add(egui::Slider::new(&mut s.ram_mb, 1024..=max_ram).step_by(256.0).suffix(tr(" MB")))
                 .changed();
-            ui.label(muted(format!("System: {:.1} GB", sys as f32 / 1024.0)));
+            ui.label(muted(tr_dyn(&format!("System: {:.1} GB", sys as f32 / 1024.0))));
             if s.ram_mb as f32 > sys as f32 * 0.75 {
                 ui.label(
-                    RichText::new("That is more than 75% of the computer's memory — the system may run short.")
+                    RichText::new(tr("That is more than 75% of the computer's memory — the system may run short."))
                         .color(theme::WARN),
                 );
             }
-            ui.label("JVM arguments");
+            ui.label(tr("JVM arguments"));
             ch |= ui
                 .add(TextEdit::singleline(&mut s.jvm_args).desired_width(f32::INFINITY))
                 .changed();
             ui.horizontal(|ui| {
-                ui.label("Game window");
+                ui.label(tr("Game window"));
                 ch |= ui
-                    .add(egui::Slider::new(&mut s.win_w, 640..=3840).text("width"))
+                    .add(egui::Slider::new(&mut s.win_w, 640..=3840).text(tr("width")))
                     .changed();
             });
             ui.horizontal(|ui| {
                 ui.add_space(70.0);
                 ch |= ui
-                    .add(egui::Slider::new(&mut s.win_h, 480..=2160).text("height"))
+                    .add(egui::Slider::new(&mut s.win_h, 480..=2160).text(tr("height")))
                     .changed();
             });
-            ch |= ui.checkbox(&mut s.fullscreen, "Launch in fullscreen mode").changed();
+            ch |= ui.checkbox(&mut s.fullscreen, tr("Launch in fullscreen mode")).changed();
             ch |= ui
-                .checkbox(&mut s.hide_launcher, "Minimize the launcher while the game is running")
+                .checkbox(&mut s.hide_launcher, tr("Minimize the launcher while the game is running"))
                 .changed();
         });
 
         section(ui, "Java", |ui| {
             let s = &mut self.cfg.settings;
             ch |= ui
-                .checkbox(&mut s.auto_java, "Pick and download Java automatically")
+                .checkbox(&mut s.auto_java, tr("Pick and download Java automatically"))
                 .changed();
             ui.label(muted(
-                "For each game version the launcher will use the right Java (8, 17 or 21) from the system or download it itself.",
+                tr("For each game version the launcher will use the right Java (8, 17 or 21) from the system or download it itself."),
             ));
             ui.add_enabled_ui(!s.auto_java, |ui| {
                 ch |= ui
                     .add(
                         TextEdit::singleline(&mut s.java_path)
-                            .hint_text("Path to java / javaw, for example C:\\Java\\bin\\java.exe")
+                            .hint_text(tr("Path to java / javaw, for example C:\\Java\\bin\\java.exe"))
                             .desired_width(f32::INFINITY),
                     )
                     .changed();
             });
         });
 
-        section(ui, "Mods", |ui| {
+        section(ui, tr("Mods"), |ui| {
             let s = &mut self.cfg.settings;
             ui.horizontal(|ui| {
-                ui.label("Default source");
+                ui.label(tr("Default source"));
                 for src in [ModSource::Modrinth, ModSource::CurseForge] {
                     ch |= ui
                         .selectable_value(&mut s.mod_source, src, src.label())
                         .changed();
                 }
             });
-            ui.label("CurseForge API key");
+            ui.label(tr("CurseForge API key"));
             ch |= ui
                 .add(
                     TextEdit::singleline(&mut s.curseforge_key)
                         .password(true)
-                        .hint_text("Free key: console.curseforge.com")
+                        .hint_text(tr("Free key: console.curseforge.com"))
                         .desired_width(f32::INFINITY),
                 )
                 .changed();
-            ui.label(muted("Modrinth works without a key."));
+            ui.label(muted(tr("Modrinth works without a key.")));
         });
 
-        section(ui, "Appearance", |ui| {
+        section(ui, tr("Appearance"), |ui| {
             let s = &mut self.cfg.settings;
-            ui.label("Interface color");
+            ui.label(tr("Interface color"));
             ui.horizontal_wrapped(|ui| {
                 for (i, (name, col)) in theme::ACCENTS.iter().enumerate() {
                     let sel = !s.use_custom_accent && s.accent == i;
-                    if swatch(ui, *col, sel, name).clicked() {
+                    if swatch(ui, *col, sel, tr(*name)).clicked() {
                         s.accent = i;
                         s.use_custom_accent = false;
                         ch = true;
                     }
                 }
                 ui.add_space(8.0);
-                ui.label("Custom color:");
+                ui.label(tr("Custom color:"));
                 let mut rgb = s.custom_accent;
                 if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
                     s.custom_accent = rgb;
@@ -2126,7 +2491,7 @@ impl App {
             });
 
             ui.add_space(4.0);
-            ui.label("Background");
+            ui.label(tr("Background"));
             ui.horizontal_wrapped(|ui| {
                 for (i, p) in theme::PALETTES.iter().enumerate() {
                     if palette_card(ui, p, s.palette == i, accent_now).clicked() {
@@ -2137,9 +2502,9 @@ impl App {
             });
 
             ui.add_space(4.0);
-            ui.label("Corner style");
+            ui.label(tr("Corner style"));
             ui.horizontal(|ui| {
-                for (label, v) in [("Sharp", 0u32), ("Soft", 1), ("Round", 2)] {
+                for (label, v) in [(tr("Sharp"), 0u32), (tr("Soft"), 1), (tr("Round"), 2)] {
                     if ui.selectable_label(s.radius == v, label).clicked() {
                         s.radius = v;
                         ch = true;
@@ -2147,11 +2512,11 @@ impl App {
                 }
             });
             ch |= ui
-                .checkbox(&mut s.glow, "Accent color glow at the top of the page")
+                .checkbox(&mut s.glow, tr("Accent color glow at the top of the page"))
                 .changed();
 
             ui.add_space(4.0);
-            ui.label("Interface scale");
+            ui.label(tr("Interface scale"));
             ui.horizontal(|ui| {
                 for (label, v) in [("90%", 0.9_f32), ("100%", 1.0), ("110%", 1.1), ("125%", 1.25), ("150%", 1.5)] {
                     if ui.selectable_label((s.ui_scale - v).abs() < 0.01, label).clicked() {
@@ -2160,7 +2525,7 @@ impl App {
                     }
                 }
             });
-            if ui.button("Reset appearance").clicked() {
+            if ui.button(tr("Reset appearance")).clicked() {
                 s.use_custom_accent = false;
                 s.accent = 0;
                 s.palette = 0;
@@ -2173,45 +2538,45 @@ impl App {
 
         let mut act: Option<(CustomKind, bool)> = None; // (what, true = remove)
         let (has_bg, has_icon) = (self.cfg.settings.has_bg, self.cfg.settings.has_icon);
-        section(ui, "Custom images", |ui| {
-            ui.label("Interface background");
-            ui.label(muted(custom::BG_RULES));
+        section(ui, tr("Custom images"), |ui| {
+            ui.label(tr("Interface background"));
+            ui.label(muted(tr(custom::BG_RULES)));
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.bg_path_input)
-                        .hint_text("Path to a file or drag an image into the window")
+                        .hint_text(tr("Path to a file or drag an image into the window"))
                         .desired_width(420.0),
                 );
-                if ui.button("Apply").clicked() {
+                if ui.button(tr("Apply")).clicked() {
                     act = Some((CustomKind::Background, false));
                 }
-                if has_bg && ui.button("Remove background").clicked() {
+                if has_bg && ui.button(tr("Remove background")).clicked() {
                     act = Some((CustomKind::Background, true));
                 }
             });
             if has_bg {
                 ch |= ui
-                    .add(egui::Slider::new(&mut self.cfg.settings.bg_dim, 0..=95).text("dimming").suffix("%"))
+                    .add(egui::Slider::new(&mut self.cfg.settings.bg_dim, 0..=95).text(tr("dimming")).suffix("%"))
                     .changed();
             }
             ui.separator();
-            ui.label("Launcher icon");
-            ui.label(muted(custom::ICON_RULES));
+            ui.label(tr("Launcher icon"));
+            ui.label(muted(tr(custom::ICON_RULES)));
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.icon_path_input)
-                        .hint_text("Path to a file or drag an image into the window")
+                        .hint_text(tr("Path to a file or drag an image into the window"))
                         .desired_width(420.0),
                 );
-                if ui.button("Apply").clicked() {
+                if ui.button(tr("Apply")).clicked() {
                     act = Some((CustomKind::Icon, false));
                 }
-                if has_icon && ui.button("Restore default").clicked() {
+                if has_icon && ui.button(tr("Restore default")).clicked() {
                     act = Some((CustomKind::Icon, true));
                 }
             });
             if let Some((ok, msg)) = &self.custom_msg {
-                ui.label(RichText::new(msg).color(if *ok { accent_now } else { theme::DANGER }));
+                ui.label(RichText::new(tr_dyn(msg)).color(if *ok { accent_now } else { theme::DANGER }));
             }
         });
         if let Some((kind, remove)) = act {
@@ -2227,20 +2592,71 @@ impl App {
             }
         }
 
-        section(ui, "Data", |ui| {
+        section(ui, tr("Language"), |ui| {
+            ui.horizontal(|ui| {
+                for l in i18n::Lang::all() {
+                    if ui
+                        .selectable_value(&mut self.cfg.settings.language, l, l.label())
+                        .changed()
+                    {
+                        i18n::set(l);
+                        ch = true;
+                    }
+                }
+            });
+        });
+
+        let mut check_now = false;
+        section(ui, tr("Updates"), |ui| {
+            if ui
+                .checkbox(
+                    &mut self.cfg.settings.check_updates,
+                    tr("Check for a new launcher version when it starts"),
+                )
+                .changed()
+            {
+                ch = true;
+            }
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!self.update_checking, |ui| {
+                    if ui.button(tr("Check now")).clicked() {
+                        check_now = true;
+                    }
+                });
+                if self.update_checking {
+                    ui.spinner();
+                }
+            });
+            if let Some((ok, m)) = &self.update_msg {
+                ui.label(RichText::new(tr_dyn(m)).color(if *ok { accent_now } else { theme::DANGER }));
+            }
+            if let Some(rel) = self.update_info.clone() {
+                if ui.button(tr("Open the release page")).clicked() {
+                    open_url(&rel.url);
+                }
+            }
+            ui.label(muted(
+                tr("Only a notice with a link is shown. Nothing is downloaded or installed automatically."),
+            ));
+        });
+        if check_now {
+            self.start_launcher_update_check(true);
+        }
+
+        section(ui, tr("Data"), |ui| {
             ui.label(muted(data_dir().display().to_string()));
             ui.horizontal(|ui| {
-                if ui.button("Open data folder").clicked() {
+                if ui.button(tr("Open data folder")).clicked() {
                     open_path(&data_dir());
                 }
-                if ui.button("Open logs folder").clicked() {
+                if ui.button(tr("Open logs folder")).clicked() {
                     open_path(&logs_dir());
                 }
             });
-            ui.label(muted("Launch logs: logs/launches. When the game crashes, everything needed is copied to logs/crashes."));
+            ui.label(muted(tr("Launch logs: logs/launches. When the game crashes, everything needed is copied to logs/crashes.")));
         });
 
-        ui.label(muted(format!("Ferrum Launcher v{VERSION}  •  MIT license")));
+        ui.label(muted(tr_dyn(&format!("Ferrum Launcher v{VERSION}  •  MIT license"))));
         if ch {
             self.dirty = true;
         }
@@ -2292,16 +2708,17 @@ impl eframe::App for App {
             ));
             let r = ctx.screen_rect();
             painter.rect_filled(r, 0.0, Color32::from_black_alpha(170));
-            painter.rect_stroke(r.shrink(14.0), 18.0, Stroke::new(3.0_f32, self.accent()));
+            painter.rect_stroke(r.shrink(14.0), 18.0, Stroke::new(3.0, self.accent()));
             painter.text(
                 r.center(),
                 Align2::CENTER_CENTER,
-                "Drop the file: an image (background, icon, skin) or a modpack (.mrpack, .zip)",
+                tr("Drop the file: an image (background, icon, skin) or a modpack (.mrpack, .zip)"),
                 FontId::proportional(22.0),
                 Color32::WHITE,
             );
         }
-        self.poll();
+        self.poll_icons(ctx);
+        self.poll(ctx);
 
         let snap = self.progress.as_ref().map(|p| p.snapshot());
         if let Some(s) = &snap {
@@ -2372,11 +2789,11 @@ fn accent_btn(ui: &mut egui::Ui, text: &str, accent: Color32) -> egui::Response 
 /// What kind of account this is, for the labels.
 fn account_kind(a: &Account) -> String {
     if a.microsoft {
-        "Microsoft account".to_string()
+        tr("Microsoft account").to_string()
     } else if a.expires_at.is_some() {
-        "temporary account".to_string()
+        tr("temporary account").to_string()
     } else {
-        "offline account".to_string()
+        tr("offline account").to_string()
     }
 }
 
@@ -2390,7 +2807,7 @@ fn card_frame(selected: bool, accent: Color32) -> Frame {
         .rounding(theme::round(14.0))
         .inner_margin(Margin::same(16.0))
         .stroke(Stroke::new(
-            if selected { 2.0_f32 } else { 1.0_f32 },
+            if selected { 2.0 } else { 1.0 },
             if selected { accent } else { theme::border() },
         ))
 }
@@ -2400,7 +2817,7 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
         .fill(theme::card())
         .rounding(theme::round(14.0))
         .inner_margin(Margin::same(18.0))
-        .stroke(Stroke::new(1.0_f32, theme::border()))
+        .stroke(Stroke::new(1.0, theme::border()))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(title).size(18.0).strong());
@@ -2413,6 +2830,38 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 fn avatar(ui: &mut egui::Ui, name: &str, color: Color32, size: f32, face: Option<egui::TextureId>) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     paint_avatar(ui.painter(), rect, name, color, face);
+}
+
+/// The icon of a mod in the search results; a letter on a plain square until the picture arrives.
+fn mod_icon(ui: &mut egui::Ui, title: &str, tex: Option<egui::TextureId>, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let painter = ui.painter();
+    match tex {
+        Some(tid) => {
+            painter.image(
+                tid,
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.rect_stroke(rect, theme::round(6.0), Stroke::new(1.0, theme::border()));
+        }
+        None => {
+            painter.rect_filled(rect, theme::round(6.0), theme::surface());
+            let letter = title
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::proportional(size * 0.45),
+                theme::muted(),
+            );
+        }
+    }
 }
 
 /// A clickable tile of the avatar picker: the picture, a name under it and a frame when chosen.
@@ -2434,7 +2883,7 @@ fn avatar_tile(
     painter.rect_stroke(
         rect,
         theme::round(10.0),
-        Stroke::new(if chosen { 2.0_f32 } else { 1.0_f32 }, if chosen { accent } else { theme::border() }),
+        Stroke::new(if chosen { 2.0 } else { 1.0 }, if chosen { accent } else { theme::border() }),
     );
     let pic = egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(56.0, 56.0));
     paint_avatar(painter, pic, name, accent, face);
@@ -2463,7 +2912,7 @@ fn paint_avatar(
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE,
         );
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, theme::border()));
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, theme::border()));
         return;
     }
     painter.circle_filled(rect.center(), size / 2.0, color);
@@ -2501,7 +2950,7 @@ enum Icon {
 }
 
 fn paint_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, col: Color32) {
-    let st = Stroke::new(1.8_f32, col);
+    let st = Stroke::new(1.8, col);
     match icon {
         Icon::Grid => {
             for (dx, dy) in [(-6.0, -6.0), (1.0, -6.0), (-6.0, 1.0), (1.0, 1.0)] {
@@ -2578,17 +3027,17 @@ fn paint_chip(p: &egui::Painter, pos: egui::Pos2, text: &str, fg: Color32, bg: C
 
 fn ago(ts: u64) -> String {
     if ts == 0 {
-        return "never launched".to_string();
+        return tr("never launched").to_string();
     }
     let d = now().saturating_sub(ts);
     if d < 60 {
-        "just now".to_string()
+        tr("just now").to_string()
     } else if d < 3600 {
-        format!("{} min ago", d / 60)
+        tr_dyn(&format!("{} min ago", d / 60))
     } else if d < 86400 {
-        format!("{}h ago", d / 3600)
+        tr_dyn(&format!("{}h ago", d / 3600))
     } else {
-        format!("{}d ago", d / 86400)
+        tr_dyn(&format!("{}d ago", d / 86400))
     }
 }
 
@@ -2662,14 +3111,14 @@ fn instance_card(
         p.text(
             rect.min + vec2(16.0, 88.0),
             Align2::LEFT_TOP,
-            format!("Played: {}", fmt_playtime(inst.playtime_secs)),
+            tr_dyn(&format!("Played: {}", fmt_playtime(inst.playtime_secs))),
             FontId::proportional(13.0),
             theme::text(),
         );
         p.text(
             rect.min + vec2(16.0, 110.0),
             Align2::LEFT_TOP,
-            format!("Memory {:.1} GB  •  {}", ram_mb as f32 / 1024.0, ago(inst.last_played)),
+            tr_dyn(&format!("Memory {:.1} GB  •  {}", ram_mb as f32 / 1024.0, ago(inst.last_played))),
             FontId::proportional(12.5),
             theme::muted(),
         );
@@ -2686,15 +3135,15 @@ fn add_card(ui: &mut egui::Ui, accent: Color32) -> egui::Response {
     {
         let p = ui.painter();
         p.rect_filled(rect, theme::round(16.0), accent.linear_multiply(0.05 + 0.07 * t));
-        p.rect_stroke(rect, theme::round(16.0), Stroke::new(1.5_f32, theme::border().lerp_to_gamma(accent, t)));
+        p.rect_stroke(rect, theme::round(16.0), Stroke::new(1.5, theme::border().lerp_to_gamma(accent, t)));
         let c = rect.center() - vec2(0.0, 10.0);
-        let st = Stroke::new(2.5_f32, accent);
+        let st = Stroke::new(2.5, accent);
         p.line_segment([c + vec2(-10.0, 0.0), c + vec2(10.0, 0.0)], st);
         p.line_segment([c + vec2(0.0, -10.0), c + vec2(0.0, 10.0)], st);
         p.text(
             rect.center() + vec2(0.0, 28.0),
             Align2::CENTER_CENTER,
-            "New instance",
+            tr("New instance"),
             FontId::proportional(15.0),
             theme::muted().lerp_to_gamma(accent, t),
         );
@@ -2751,7 +3200,7 @@ fn swatch(ui: &mut egui::Ui, col: Color32, selected: bool, name: &str) -> egui::
         let p = ui.painter();
         p.circle_filled(rect.center(), 13.0, col);
         if selected {
-            p.circle_stroke(rect.center(), 16.5, Stroke::new(2.0_f32, theme::text()));
+            p.circle_stroke(rect.center(), 16.5, Stroke::new(2.0, theme::text()));
         }
     }
     if resp.hovered() {
@@ -2776,12 +3225,12 @@ fn palette_card(ui: &mut egui::Ui, pal: &theme::Palette, selected: bool, accent:
         p.rect_stroke(
             prev,
             12.0,
-            Stroke::new(if selected { 2.5_f32 } else { 1.0_f32 }, if selected { accent } else { theme::border() }),
+            Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { accent } else { theme::border() }),
         );
         p.text(
             egui::pos2(rect.center().x, rect.bottom() - 10.0),
             Align2::CENTER_CENTER,
-            pal.name,
+            tr(pal.name),
             FontId::proportional(13.5),
             if selected { theme::text() } else { theme::muted() },
         );

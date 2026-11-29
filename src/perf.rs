@@ -34,6 +34,7 @@ pub fn install_for(http: &Client, inst: &Instance) -> Result<String> {
                 &inst.mc_version,
                 inst.loader,
                 &dir,
+                mods::Kind::Mod,
             )?;
             Ok(format!("Sodium installed: {}", log.join(", ")))
         }

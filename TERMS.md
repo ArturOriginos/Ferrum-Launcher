@@ -19,7 +19,7 @@ Offline and temporary accounts do not replace a licensed account. You are respon
 If you sign in with a Microsoft account, you sign in on Microsoft's own page and the launcher never sees your password. The launcher keeps the sign-in tokens on your computer and sends them only to Microsoft, Xbox and Mojang services. The tokens are not encrypted: anyone who can read the files of your computer account can use them, so protect your computer account. Deleting the account in the launcher removes its saved sign-in.
 
 6. Data on your computer
-Settings, instances and logs are stored locally on your computer. The launcher does not send them to the author of the project. Microsoft sign-in tokens are kept in a separate file in the launcher's data folder, not in the settings file, and are never written to the logs. Launch and crash logs may contain your nickname and file paths: check them before sending them to other people.
+Settings, instances and logs are stored locally on your computer. The launcher does not send them to the author of the project. Microsoft sign-in tokens are kept in a separate file in the launcher's data folder, not in the settings file, and are never written to the logs. When it starts, the launcher asks GitHub for the number of the latest release (this can be turned off in the settings), and when you search for or install mods, resource packs, shaders and modpacks it contacts Modrinth or CurseForge. Launch and crash logs may contain your nickname and file paths: check them before sending them to other people.
 
 7. Trademarks
 Minecraft is a trademark of Mojang AB. The project is not affiliated with Mojang Studios or Microsoft and is not endorsed by them.

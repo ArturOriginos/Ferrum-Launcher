@@ -1,35 +1,57 @@
 name: Release
 
+# The build starts for a tag with ANY name (v1.2.3, test, my-build, 2026-11-26 ...) and also when a release
+# is published in the GitHub interface for an existing tag. The release is created at once if it does not
+# exist yet, and every build uploads its files to it as soon as it is ready.
 on:
   push:
-    tags: ["v*"]
+    tags: ["**"]
+  release:
+    types: [published]
 
-# By default jobs can only read the repository; the jobs that need more ask for it themselves.
+# If two events arrive for the same tag (creating a release in the interface also creates the tag),
+# only the newest run is kept.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  # The tag must match the version in Cargo.toml, otherwise the release would ship a wrongly named build.
-  check:
+  # Creates the release right away so that the builds below can upload into it as soon as they finish.
+  release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v6
-      - name: Tag must match the version in Cargo.toml
+        with:
+          persist-credentials: false
+      - name: Create the release if it does not exist yet
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, files will be added to it."
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
+          fi
+      - name: Warn if the tag differs from the version in Cargo.toml
+        shell: bash
+        run: |
           ver="$(grep -m1 '^version' Cargo.toml | sed -E 's/^version *= *"([^"]+)".*/\1/')"
-          echo "tag=$tag, Cargo.toml=$ver"
-          if [ "$tag" != "$ver" ]; then
-            echo "::error::Tag v$tag does not match the version $ver in Cargo.toml"
-            exit 1
+          if [ "${TAG#v}" != "$ver" ]; then
+            echo "::warning::Tag '$TAG' differs from the version $ver in Cargo.toml. The release is built anyway."
           fi
 
   build:
-    needs: check
+    needs: release
     permissions:
-      contents: read
-      id-token: write
+      contents: write # uploads the files into the release
+      id-token: write # build provenance attestation
       attestations: write
     strategy:
       fail-fast: false
@@ -46,6 +68,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -66,7 +90,9 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          name="ferrum-launcher-${GITHUB_REF_NAME}-${TARGET}"
+          # the tag may contain characters that are not allowed in file names
+          safe="$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-')"
+          name="ferrum-launcher-${safe}-${TARGET}"
           mkdir "$name"
           cp "target/${TARGET}/release/ferrum-launcher" "$name/"
           cp README.md LICENSE "$name/"
@@ -80,7 +106,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          $name = "ferrum-launcher-$($env:GITHUB_REF_NAME)-$($env:TARGET)"
+          $safe = $env:GITHUB_REF_NAME -replace '[^A-Za-z0-9._-]', '-'
+          $name = "ferrum-launcher-$safe-$($env:TARGET)"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item "target/$($env:TARGET)/release/ferrum-launcher.exe" $name
           Copy-Item README.md, LICENSE $name
@@ -89,31 +116,16 @@ jobs:
           "$hash  $name.zip" | Out-File -FilePath "$name.zip.sha256" -Encoding ascii
           "ASSET=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "ASSET_SUM=$name.zip.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      # The files go into the release right now, without waiting for the other builds.
+      - name: Upload the files to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" "$ASSET" "$ASSET_SUM" --clobber --repo "$GITHUB_REPOSITORY"
+      # A failed attestation (for example in a private repository) must not break the release.
       - name: Build provenance attestation
+        continue-on-error: true
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: ${{ env.ASSET }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dist-${{ matrix.target }}
-          path: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET_SUM }}
-          if-no-files-found: error
-
-  # One job publishes the release for all builds. Four parallel jobs creating the same release can race
-  # and leave duplicate or incomplete releases.
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: dist/*
-          generate_release_notes: true
