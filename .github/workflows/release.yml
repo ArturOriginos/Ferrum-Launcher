@@ -84,6 +84,28 @@ jobs:
           # optional repository variable: the Azure application ID for Microsoft sign-in
           FERRUM_MS_CLIENT_ID: ${{ vars.FERRUM_MS_CLIENT_ID }}
         run: cargo build --release --target ${{ matrix.target }}
+      # Optional code signing of the Windows exe with SignPath (free for open source). It runs only when
+      # the repository variable SIGNPATH_ORGANIZATION_ID is set, see README -> Antivirus and SmartScreen.
+      - name: Upload the unsigned exe for signing
+        id: unsigned
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows
+          path: target/${{ matrix.target }}/release/ferrum-launcher.exe
+          if-no-files-found: error
+      - name: Sign the exe with SignPath
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -109,7 +131,12 @@ jobs:
           $safe = $env:GITHUB_REF_NAME -replace '[^A-Za-z0-9._-]', '-'
           $name = "ferrum-launcher-$safe-$($env:TARGET)"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item "target/$($env:TARGET)/release/ferrum-launcher.exe" $name
+          $exe = "target/$($env:TARGET)/release/ferrum-launcher.exe"
+          # the signed exe from SignPath replaces the unsigned one when signing is set up
+          $signed = Get-ChildItem signed -Recurse -Filter ferrum-launcher.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($signed) { $exe = $signed.FullName; Write-Host "Using the signed exe" }
+          Copy-Item $exe $name
+          Get-AuthenticodeSignature "$name/ferrum-launcher.exe" | Format-List Status, StatusMessage
           Copy-Item README.md, LICENSE $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
