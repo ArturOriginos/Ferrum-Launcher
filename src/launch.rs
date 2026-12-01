@@ -1,6 +1,6 @@
 use crate::config::*;
 use crate::net::Progress;
-use crate::{java, loaders, minecraft, msauth, perf, skin};
+use crate::{crash, java, loaders, minecraft, msauth, perf, skin};
 use anyhow::{anyhow, Context, Result};
 use reqwest::blocking::Client;
 use std::{
@@ -172,13 +172,23 @@ fn run_inner(
     if status.success() {
         progress.finish("Game closed");
     } else {
+        // Which mod crashed the game: written to the log first, so the copy of the log in the
+        // crash folder has it too.
+        let tail = read_tail(log, 400_000);
+        let culprit_lines = crash::describe(&crash::analyze(&game_dir, &tail, started));
+        for l in &culprit_lines {
+            note(log, l);
+        }
         let dest = collect_crash(&game_dir, log, started, inst);
         note(log, &format!("Crash logs saved: {}", dest.display()));
-        let hint = diagnose(&read_tail(log, 400_000));
+        let hint = diagnose(&tail);
         let mut msg = format!(
             "The game exited with an error (code {code}).\n\nCrash logs saved to the folder:\n{}",
             dest.display()
         );
+        if !culprit_lines.is_empty() {
+            msg.push_str(&format!("\n\n{}", culprit_lines.join("\n")));
+        }
         if let Some(h) = hint {
             note(log, &format!("Possible cause: {h}"));
             msg.push_str(&format!("\n\nPossible cause: {h}"));

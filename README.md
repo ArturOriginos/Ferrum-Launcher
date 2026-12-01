@@ -6,7 +6,7 @@ A Minecraft launcher written in Rust. A single executable, no Electron and no in
 - **Loaders**: Vanilla, Fabric, Quilt, Forge, NeoForge
 - **Modpack export** to `.mrpack` and **skins** for offline accounts
 - **Modpack import**: Modrinth (`.mrpack`) and CurseForge (`.zip`), just drag the file into the window
-- **Mods**: search and install from CurseForge or Modrinth with the mod icons in the results, enable or disable with one click, and update them with one click
+- **Mods**: search and install from CurseForge or Modrinth, icons in the results and in the list of installed mods, enable or disable with one click, and update them with one click
 - **Resource packs and shaders**: search and install them the same way, per instance
 - **Modpacks**: search Modrinth or CurseForge and install a modpack as a new instance straight from the launcher
 - **Languages**: English, Russian and Ukrainian
@@ -14,7 +14,7 @@ A Minecraft launcher written in Rust. A single executable, no Electron and no in
 - **Accounts**: licensed accounts through Microsoft sign-in, offline and temporary accounts (created in the launcher, valid for 24 hours), with a choice of avatar: 11 character heads or the face of your skin
 - **Java**: the required version is picked or downloaded automatically
 - **Optimization**: Sodium (Fabric, Quilt, NeoForge) and OptiFine (Forge) are installed automatically
-- **Logs**: a log for every launch and a separate folder for every game crash
+- **Logs**: a log for every launch and a separate folder for every game crash; after a crash the launcher names the mod that most likely caused it
 - **Play time** per instance and a launch counter
 - **Custom images**: any background and your own icon (drag the file into the window)
 - **Appearance**: your own interface color (any color from a palette), 9 ready-made accents, 10 background palettes (including light ones), corner style, scale 90–150%
@@ -39,6 +39,10 @@ CurseForge serves mods only with an API key. Get a free key at
 <https://console.curseforge.com> and paste it into **Settings → Mods**.
 Every user enters their own key: embedding a key into public builds is forbidden by the CurseForge rules.
 Modrinth works without a key.
+
+## Crashes
+
+When the game exits with an error, the logs are copied to `logs/crashes` and the launcher shows the mod that most likely caused the crash with the reason, and writes the same lines to the launch log. It uses the crash report, the end of the game log and the files of the `mods` folder, all on your computer. It is a best guess: a mod that is named is the first place to look, not a proof.
 
 ## Exporting modpacks
 

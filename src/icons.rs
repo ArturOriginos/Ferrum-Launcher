@@ -1,13 +1,15 @@
-//! Icons of mods in the search results: downloaded in the background and shown when they arrive.
+//! Icons of mods: in the search results (downloaded in the background and shown when they arrive)
+//! and in the list of installed files (taken from inside the file, nothing is downloaded).
 //!
 //! Only the image hosts of Modrinth and CurseForge are contacted, every icon is limited in size
 //! and shrunk to 64×64 pixels. A mod whose icon cannot be loaded simply keeps a letter placeholder.
 
-use crate::net;
+use crate::{jarinfo, net};
 use eframe::egui;
 use rayon::prelude::*;
 use reqwest::blocking::Client;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Modrinth icons are at most 256 KiB and CurseForge thumbnails are smaller still.
@@ -74,6 +76,55 @@ pub fn fetch(http: Client, urls: Vec<String>, inbox: IconInbox, ctx: egui::Conte
     );
 }
 
+/// The key under which the icon of an installed file is kept (the keys of web icons are links).
+pub fn file_key(p: &Path) -> String {
+    format!("file:{}", p.display())
+}
+
+/// Loads the icons of installed files (mods, resource packs) in the background. The picture is taken
+/// from inside the file: the icon that the mod declares or `pack.png` of a resource pack.
+pub fn fetch_files(paths: Vec<PathBuf>, inbox: IconInbox, ctx: egui::Context) {
+    if paths.is_empty() {
+        return;
+    }
+    net::spawn_guarded(
+        |_| {},
+        move || {
+            paths.par_iter().for_each(|p| {
+                if let Some(img) = load_from_file(p) {
+                    inbox.push(file_key(p), img);
+                    ctx.request_repaint();
+                }
+            });
+        },
+    );
+}
+
+/// The icon inside a mod file or a resource pack, shrunk to 64×64 pixels.
+pub fn load_from_file(path: &Path) -> Option<egui::ColorImage> {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+    let meta = jarinfo::read_meta(&mut z);
+    let candidates: Vec<String> = meta
+        .icon
+        .into_iter()
+        .chain(std::iter::once("pack.png".to_string()))
+        .collect();
+    for c in candidates {
+        let name = c.trim_start_matches('/').to_string();
+        let Ok(f) = z.by_name(&name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > MAX_BYTES {
+            continue;
+        }
+        if let Some(img) = decode(&bytes) {
+            return Some(img);
+        }
+    }
+    None
+}
+
 fn download(http: &Client, url: &str) -> Option<egui::ColorImage> {
     if !allowed_url(url) {
         return None;
@@ -133,6 +184,72 @@ mod tests {
         src.write_to(&mut cur, image::ImageFormat::Png).unwrap();
         let img = decode(&cur.into_inner()).expect("decodes");
         assert_eq!(img.size, [64, 64]);
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let src = image::DynamicImage::ImageRgba8(image::RgbaImage::new(w, h));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        src.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        cur.into_inner()
+    }
+
+    fn write_zip(path: &Path, files: &[(&str, Vec<u8>)]) {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (name, data) in files {
+            w.start_file(*name, o.clone()).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn the_icon_of_a_mod_file_is_read_from_inside_it() {
+        let dir = std::env::temp_dir().join(format!("ferrum-test-modicon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let with_icon = dir.join("demo.jar");
+        write_zip(
+            &with_icon,
+            &[
+                ("fabric.mod.json", br#"{"id":"demo","icon":"assets/demo/icon.png"}"#.to_vec()),
+                ("assets/demo/icon.png", png_bytes(128, 64)),
+            ],
+        );
+        assert_eq!(load_from_file(&with_icon).expect("icon").size, [64, 64]);
+
+        // a resource pack has pack.png
+        let pack = dir.join("pack.zip");
+        write_zip(&pack, &[("pack.png", png_bytes(32, 32)), ("pack.mcmeta", b"{}".to_vec())]);
+        assert_eq!(load_from_file(&pack).expect("pack icon").size, [64, 64]);
+
+        // a mod without a picture, a damaged picture and a file that is not an archive
+        let plain = dir.join("plain.jar");
+        write_zip(&plain, &[("fabric.mod.json", br#"{"id":"plain"}"#.to_vec())]);
+        assert!(load_from_file(&plain).is_none());
+        let broken = dir.join("broken.jar");
+        write_zip(
+            &broken,
+            &[
+                ("fabric.mod.json", br#"{"id":"b","icon":"i.png"}"#.to_vec()),
+                ("i.png", b"not a picture".to_vec()),
+            ],
+        );
+        assert!(load_from_file(&broken).is_none());
+        let junk = dir.join("junk.jar");
+        std::fs::write(&junk, b"this is not a zip").unwrap();
+        assert!(load_from_file(&junk).is_none());
+        assert!(load_from_file(&dir.join("missing.jar")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_keys_differ_from_links() {
+        let k = file_key(Path::new("/m/a.jar"));
+        assert!(k.starts_with("file:"));
+        assert!(!allowed_url(&k));
     }
 
     #[test]

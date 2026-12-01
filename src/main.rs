@@ -4,12 +4,14 @@
 mod app;
 mod avatar;
 mod config;
+mod crash;
 mod custom;
 mod export;
 mod i18n;
 mod i18n_data;
 mod icons;
 mod import;
+mod jarinfo;
 mod java;
 mod launch;
 mod loaders;

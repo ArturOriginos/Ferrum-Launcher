@@ -171,11 +171,13 @@ fn translate_whole(l: Lang, s: &str) -> Option<String> {
             continue;
         }
         // after "Error: " (and before the launch log) there is another message of the program: translate it too
-        let recurse = tpl
-            .segs
-            .first()
-            .map_or(false, |f| *f == "Error: " || *f == "Microsoft sign-in failed: ")
-            || tpl.segs.iter().any(|s| s.contains("Launch log:"));
+        // (the message after a crash holds the mod lines and the possible cause, they are translated too)
+        let recurse = tpl.segs.first().map_or(false, |f| {
+            *f == "Error: "
+                || *f == "Microsoft sign-in failed: "
+                || *f == "Possible cause: "
+                || f.starts_with("The game exited with an error")
+        }) || tpl.segs.iter().any(|s| s.contains("Launch log:"));
         let args: Vec<String> = args
             .iter()
             .map(|a| if recurse { translate_dyn(l, a) } else { a.to_string() })
@@ -262,6 +264,22 @@ mod tests {
         );
         // an unknown message stays English but the prefix is translated
         assert_eq!(translate_dyn(Lang::Russian, "Error: something odd"), "Ошибка: something odd");
+    }
+
+    #[test]
+    fn the_crash_message_is_translated_with_its_mod_lines() {
+        let msg = "The game exited with an error (code 1).\n\nCrash logs saved to the folder:\n/tmp/c\n\nMod that most likely crashed the game: Sodium (s.jar)\nA Mixin of this mod failed to apply.\n\nPossible cause: The mods folder contains two copies of the same mod. Keep only one.";
+        let ru = translate_dyn(Lang::Russian, msg);
+        assert!(ru.starts_with("Игра завершилась с ошибкой (код 1)."), "{ru}");
+        assert!(ru.contains("/tmp/c"), "{ru}");
+        assert!(ru.contains("Мод, который, скорее всего, вызвал краш: Sodium (s.jar)"), "{ru}");
+        assert!(ru.contains("Не удалось применить Mixin этого мода."), "{ru}");
+        assert!(
+            ru.contains("Возможная причина: В папке mods лежат две копии одного мода. Оставьте только одну."),
+            "{ru}"
+        );
+        let uk = translate_dyn(Lang::Ukrainian, msg);
+        assert!(uk.contains("Мод, який, імовірно, спричинив крах: Sodium (s.jar)"), "{uk}");
     }
 
     #[test]

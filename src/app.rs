@@ -1912,7 +1912,7 @@ impl App {
             card_frame(false, accent).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    mod_icon(ui, &hit.title, icon, 48.0);
+                    mod_icon(ui, &hit.title, icon, 48.0, false);
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -1957,6 +1957,14 @@ impl App {
         if self.installed_for.as_deref() != Some(cache_key.as_str()) {
             self.installed = mods::list_installed(&dir, kind.exts());
             self.installed_for = Some(cache_key);
+            // keep only the pictures of files that are still in the folder
+            let keep: std::collections::HashSet<String> = self
+                .installed
+                .iter()
+                .map(|m| icons::file_key(&dir.join(&m.file)))
+                .collect();
+            self.mod_icons.retain(|k, _| !k.starts_with("file:") || keep.contains(k));
+            self.mod_icon_requested.retain(|k| !k.starts_with("file:") || keep.contains(k));
         }
         let n = self.installed.len();
         let (title, folder_btn, empty_msg) = match kind {
@@ -2006,14 +2014,27 @@ impl App {
             ui.label(muted(tr_dyn(&self.mod_update_msg)));
         }
         let list = self.installed.clone();
+        // the pictures of the files are taken from inside them, in the background
+        let wanted: Vec<std::path::PathBuf> = list
+            .iter()
+            .map(|m| dir.join(&m.file))
+            .filter(|p| self.mod_icon_requested.insert(icons::file_key(p)))
+            .collect();
+        icons::fetch_files(wanted, self.icon_inbox.clone(), ui.ctx().clone());
         let updates = self.mod_updates.clone();
         let mut action: Option<(InstalledMod, bool)> = None; // (file, true = remove)
         let mut single_update: Option<modupdate::Update> = None;
         for m in &list {
             let upd = updates.iter().find(|u| u.file == m.file).cloned();
+            let shown = m.file.trim_end_matches(".disabled");
+            let tex = self
+                .mod_icons
+                .get(&icons::file_key(&dir.join(&m.file)))
+                .map(|t| t.id());
             ui.horizontal(|ui| {
+                mod_icon(ui, shown, tex, 32.0, !m.enabled);
                 let color = if m.enabled { theme::text() } else { theme::muted() };
-                ui.label(RichText::new(m.file.trim_end_matches(".disabled")).color(color));
+                ui.label(RichText::new(shown).color(color));
                 if !m.enabled {
                     ui.label(muted(tr("(disabled)")));
                 }
@@ -2832,17 +2853,19 @@ fn avatar(ui: &mut egui::Ui, name: &str, color: Color32, size: f32, face: Option
     paint_avatar(ui.painter(), rect, name, color, face);
 }
 
-/// The icon of a mod in the search results; a letter on a plain square until the picture arrives.
-fn mod_icon(ui: &mut egui::Ui, title: &str, tex: Option<egui::TextureId>, size: f32) {
+/// The icon of a mod (in the search results or in the list of installed files); a letter on a plain
+/// square until the picture arrives or if the mod has none. `dim` is for disabled files.
+fn mod_icon(ui: &mut egui::Ui, title: &str, tex: Option<egui::TextureId>, size: f32, dim: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
     match tex {
         Some(tid) => {
+            let tint = if dim { Color32::from_white_alpha(90) } else { Color32::WHITE };
             painter.image(
                 tid,
                 rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
+                tint,
             );
             painter.rect_stroke(rect, theme::round(6.0), Stroke::new(1.0, theme::border()));
         }

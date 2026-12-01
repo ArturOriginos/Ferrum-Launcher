@@ -4,6 +4,22 @@ Versions follow [SemVer](https://semver.org/): `0.MINOR.PATCH`.
 A new feature bumps MINOR (0.1.0 → 0.2.0), a fix bumps PATCH (0.1.0 → 0.1.1).
 Every version has a matching git tag `vX.Y.Z` and a release on GitHub.
 
+## [0.18.0] — icons of installed files
+- The list of installed mods shows the icon of every mod next to its name, so mods can be told apart at a glance
+- The picture is taken from inside the file itself (the icon that the mod declares in `fabric.mod.json`, `quilt.mod.json`, `mods.toml` or `mcmod.info`), so it works for mods from any source and nothing is downloaded
+- Resource packs show their `pack.png`; a file without a picture keeps a letter on a plain square
+- Icons of disabled files are dimmed; the pictures load in the background and are shrunk to 64×64 pixels (at most 1 MB per picture)
+- Tests for reading the descriptions of the four mod formats and the pictures inside files
+
+## [0.17.0] — which mod crashed the game
+- After a crash the launcher names the mod that most likely caused it, in the error window and in the launch log (`logs/launches`, and the copy in `logs/crashes`)
+- Clues, from the most reliable: suspects named by the crash report (Forge, NeoForge), problems reported by the mod loader (`Mod 'X' (id) requires ...`, `Mod file:`), a failed Mixin (`Mixin apply for mod X`), the first mod in the stack trace. Up to 4 suspects are listed, each with the reason
+- The stack trace is matched to the mod files by the file name, the Forge transformer name, the folder of the class and the Mixin method name
+- When the game ran out of memory, no mod is blamed by the stack trace
+- Everything is read on this computer, nothing is sent anywhere
+- The text after a crash (mod lines and possible cause) is translated too
+- Tests for every clue and for a whole crash folder
+
 ## [0.16.0] — launcher update check
 - On start the launcher asks GitHub for the latest published release and shows a notice with a link to its page when the number is higher than the running version (a tag like `test` is ignored, only version-like tags are compared)
 - Nothing is downloaded or installed automatically, the notice can be dismissed with **Later**

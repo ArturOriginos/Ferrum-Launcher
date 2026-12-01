@@ -422,4 +422,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("Signing in to Microsoft…", "Вхожу в Microsoft…", "Входжу в Microsoft…"),
     ("Microsoft sign-in failed: {}", "Не удалось войти через Microsoft: {}", "Не вдалося увійти через Microsoft: {}"),
     ("Microsoft account: signed in", "Аккаунт Microsoft: вход выполнен", "Акаунт Microsoft: вхід виконано"),
+    ("Mod that most likely crashed the game: {}", "Мод, который, скорее всего, вызвал краш: {}", "Мод, який, імовірно, спричинив крах: {}"),
+    ("Other suspect mods: {}", "Другие подозреваемые моды: {}", "Інші підозрювані моди: {}"),
+    ("The crash report names this mod as the suspect.", "Отчёт о краше указывает на этот мод.", "Звіт про крах вказує на цей мод."),
+    ("A Mixin of this mod failed to apply.", "Не удалось применить Mixin этого мода.", "Не вдалося застосувати Mixin цього мода."),
+    ("The error happened in the code of this mod (see the stack trace in the crash report).", "Ошибка произошла в коде этого мода (см. трассировку стека в отчёте о краше).", "Помилка сталася в коді цього мода (див. трасування стека у звіті про крах)."),
+    ("The mod loader reports a problem with this mod: {}", "Загрузчик модов сообщает о проблеме с этим модом: {}", "Завантажувач модів повідомляє про проблему з цим модом: {}"),
+    ("The mod loader could not load this mod.", "Загрузчик модов не смог загрузить этот мод.", "Завантажувач модів не зміг завантажити цей мод."),
 ];
