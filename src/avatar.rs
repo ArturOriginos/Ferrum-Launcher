@@ -4,7 +4,142 @@
 //! Every picture is described by 8 rows of 8 characters; each character is a key in the palette.
 //! The preview sheet `assets/avatars-preview.png` is rendered from exactly these tables.
 
+use crate::anim::{self, Anim, Fit};
+use crate::config::data_dir;
+use crate::icons;
+use anyhow::{anyhow, bail, Result};
 use eframe::egui;
+use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageFormat};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// The value of `Account::avatar` that means "the picture that the person chose" (a file in `avatars/`).
+/// No preset may use this id.
+pub const CUSTOM_ID: &str = "custom";
+const CUSTOM_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const CUSTOM_MIN: u32 = 32;
+const CUSTOM_MAX: u32 = 4096;
+/// The size of the saved picture.
+const CUSTOM_SIDE: u32 = 128;
+
+/// The frames of an animated avatar take at most this much memory.
+const CUSTOM_GIF_BUDGET: usize = 8 * 1024 * 1024;
+
+pub const CUSTOM_RULES: &str = "PNG, JPG, WebP or GIF (animated)  •  up to 5 MB  •  from 32×32 px. A picture that is not square is cropped to a square in the middle. It is shown in the launcher only.";
+
+fn avatars_dir() -> PathBuf {
+    data_dir().join("avatars")
+}
+
+/// The file of an account's picture. The id is used in a file name, so only what an account id
+/// consists of (hex digits and dashes) is accepted.
+fn file_in(dir: &Path, uuid: &str) -> Result<PathBuf> {
+    if uuid.is_empty() || !uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        bail!("Invalid account id");
+    }
+    Ok(dir.join(format!("{uuid}.png")))
+}
+
+/// The file of an animated avatar.
+fn gif_in(dir: &Path, uuid: &str) -> Result<PathBuf> {
+    Ok(file_in(dir, uuid)?.with_extension("gif"))
+}
+
+/// Takes a GIF as the avatar: the file is kept as it is, it is shrunk when it is shown.
+fn set_custom_gif_in(dir: &Path, uuid: &str, src: &Path) -> Result<()> {
+    let target = gif_in(dir, uuid)?;
+    let meta = fs::metadata(src).map_err(|_| anyhow!("File not found: {}", src.display()))?;
+    if meta.len() > CUSTOM_MAX_BYTES {
+        bail!(
+            "File is too large: {:.1} MB, maximum {} MB",
+            meta.len() as f64 / 1_048_576.0,
+            CUSTOM_MAX_BYTES / 1_048_576
+        );
+    }
+    let bytes = fs::read(src).map_err(|e| anyhow!("Could not read the image: {e}"))?;
+    let (w, h) = anim::check_gif(&bytes)?;
+    if w < CUSTOM_MIN || h < CUSTOM_MIN {
+        bail!("The picture is too small: {w}×{h}. Minimum is {CUSTOM_MIN}×{CUSTOM_MIN}");
+    }
+    if w > CUSTOM_MAX || h > CUSTOM_MAX {
+        bail!("The picture is too large: {w}×{h}. Maximum is {CUSTOM_MAX}×{CUSTOM_MAX}");
+    }
+    fs::create_dir_all(dir)?;
+    fs::write(&target, &bytes).map_err(|e| anyhow!("Could not save the picture: {e}"))?;
+    let _ = fs::remove_file(file_in(dir, uuid)?);
+    Ok(())
+}
+
+/// Takes a picture from a file, crops it to a square and saves it as 128×128 PNG
+/// (a GIF stays a GIF, see `set_custom_gif_in`).
+fn set_custom_in(dir: &Path, uuid: &str, src: &Path) -> Result<()> {
+    let target = file_in(dir, uuid)?;
+    if anim::is_gif_file(src) {
+        return set_custom_gif_in(dir, uuid, src);
+    }
+    let img = crate::custom::open(src, CUSTOM_MAX_BYTES)?;
+    let (w, h) = img.dimensions();
+    if w < CUSTOM_MIN || h < CUSTOM_MIN {
+        bail!("The picture is too small: {w}×{h}. Minimum is {CUSTOM_MIN}×{CUSTOM_MIN}");
+    }
+    if w > CUSTOM_MAX || h > CUSTOM_MAX {
+        bail!("The picture is too large: {w}×{h}. Maximum is {CUSTOM_MAX}×{CUSTOM_MAX}");
+    }
+    // resized in premultiplied colours, so transparent parts leave no dark edge
+    let mut rgba = img.to_rgba8();
+    icons::premultiply(&mut rgba);
+    let mut out = DynamicImage::ImageRgba8(rgba)
+        .resize_to_fill(CUSTOM_SIDE, CUSTOM_SIDE, FilterType::Triangle)
+        .to_rgba8();
+    icons::unpremultiply(&mut out);
+    fs::create_dir_all(dir)?;
+    DynamicImage::ImageRgba8(out)
+        .save_with_format(&target, ImageFormat::Png)
+        .map_err(|e| anyhow!("Could not save the picture: {e}"))?;
+    let _ = fs::remove_file(gif_in(dir, uuid)?);
+    Ok(())
+}
+
+/// The picture of an account: an animation (one frame for a still picture).
+fn load_custom_in(dir: &Path, uuid: &str) -> Option<Anim> {
+    if let Ok(g) = gif_in(dir, uuid) {
+        if let Ok(bytes) = fs::read(&g) {
+            return anim::decode_gif(&bytes, Fit::Square(CUSTOM_SIDE), CUSTOM_GIF_BUDGET).ok();
+        }
+    }
+    let bytes = fs::read(file_in(dir, uuid).ok()?).ok()?;
+    let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        return None;
+    }
+    icons::premultiply(&mut img);
+    Some(Anim::still(egui::ColorImage::from_rgba_premultiplied(
+        [w as usize, h as usize],
+        img.as_raw(),
+    )))
+}
+
+fn remove_custom_in(dir: &Path, uuid: &str) {
+    if let Ok(p) = file_in(dir, uuid) {
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(p.with_extension("gif"));
+    }
+}
+
+pub fn set_custom(uuid: &str, src: &Path) -> Result<()> {
+    set_custom_in(&avatars_dir(), uuid, src)
+}
+
+pub fn load_custom(uuid: &str) -> Option<Anim> {
+    load_custom_in(&avatars_dir(), uuid)
+}
+
+pub fn remove_custom(uuid: &str) {
+    remove_custom_in(&avatars_dir(), uuid);
+}
 
 pub struct Preset {
     /// Stored in config.json (`avatar` field of an account). Never change an existing id.
@@ -297,5 +432,126 @@ mod tests {
             assert_eq!(px.len(), 256);
             assert!(px.chunks(4).all(|c| c[3] == 255));
         }
+    }
+}
+
+#[cfg(test)]
+mod custom_tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ferrum-test-avatar-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn picture(path: &Path, w: u32, h: u32) {
+        let mut img = image::RgbaImage::new(w, h);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([220, 40, 40, 255]);
+        }
+        DynamicImage::ImageRgba8(img).save(path).unwrap();
+    }
+
+    #[test]
+    fn no_preset_uses_the_reserved_id() {
+        assert!(PRESETS.iter().all(|p| p.id != CUSTOM_ID));
+    }
+
+    #[test]
+    fn a_wide_picture_becomes_a_square_avatar() {
+        let d = temp("set");
+        let src = d.join("me.png");
+        picture(&src, 300, 150);
+        let store = d.join("avatars");
+        set_custom_in(&store, "0123-abcd", &src).unwrap();
+        assert_eq!(image::open(store.join("0123-abcd.png")).unwrap().dimensions(), (128, 128));
+        let shown = load_custom_in(&store, "0123-abcd").expect("loads");
+        assert_eq!(shown.frames[0].size, [128, 128]);
+        assert!(!shown.is_animated());
+        assert!(load_custom_in(&store, "ffff").is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn gif(path: &Path, frames: u32, w: u32, h: u32) {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        let mut buf = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut buf);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            for i in 0..frames {
+                let img = image::RgbaImage::from_pixel(w, h, image::Rgba([(i * 40 % 256) as u8, 90, 200, 255]));
+                let f = image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(80, 1));
+                enc.encode_frame(f).unwrap();
+            }
+        }
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn an_animated_avatar_stays_animated_and_replaces_a_still_one() {
+        let d = temp("gif");
+        let store = d.join("avatars");
+        let still = d.join("still.png");
+        picture(&still, 64, 64);
+        set_custom_in(&store, "abcd", &still).unwrap();
+        assert!(store.join("abcd.png").exists());
+
+        let moving = d.join("moving.gif");
+        gif(&moving, 5, 96, 48);
+        set_custom_in(&store, "abcd", &moving).unwrap();
+        assert!(store.join("abcd.gif").exists());
+        assert!(!store.join("abcd.png").exists(), "only one picture per account");
+        let a = load_custom_in(&store, "abcd").expect("loads");
+        assert!(a.is_animated());
+        assert_eq!(a.frames.len(), 5);
+        assert_eq!(a.frames[0].size, [128, 128]);
+
+        // a still picture takes the place of the animation again
+        set_custom_in(&store, "abcd", &still).unwrap();
+        assert!(store.join("abcd.png").exists() && !store.join("abcd.gif").exists());
+        assert!(!load_custom_in(&store, "abcd").unwrap().is_animated());
+
+        set_custom_in(&store, "abcd", &moving).unwrap();
+        remove_custom_in(&store, "abcd");
+        assert!(load_custom_in(&store, "abcd").is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_tiny_or_fake_gif_is_refused() {
+        let d = temp("gifbad");
+        let store = d.join("avatars");
+        let tiny = d.join("tiny.gif");
+        gif(&tiny, 2, 16, 16);
+        let e = set_custom_in(&store, "abcd", &tiny).unwrap_err().to_string();
+        assert!(e.contains("too small"), "{e}");
+        let fake = d.join("fake.gif");
+        fs::write(&fake, b"not really a gif").unwrap();
+        assert!(set_custom_in(&store, "abcd", &fake).is_err());
+        assert!(!store.join("abcd.gif").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bad_pictures_and_ids_are_refused() {
+        let d = temp("bad");
+        let store = d.join("avatars");
+        let tiny = d.join("tiny.png");
+        picture(&tiny, 16, 16);
+        let e = set_custom_in(&store, "abcd", &tiny).unwrap_err().to_string();
+        assert!(e.contains("too small") && e.contains("16×16"), "{e}");
+        let text = d.join("notes.txt");
+        fs::write(&text, b"hello").unwrap();
+        assert!(set_custom_in(&store, "abcd", &text).is_err());
+        assert!(set_custom_in(&store, "abcd", &d.join("missing.png")).is_err());
+        let ok = d.join("ok.png");
+        picture(&ok, 64, 64);
+        // an id that could point outside the folder
+        assert!(set_custom_in(&store, "../evil", &ok).is_err());
+        assert!(set_custom_in(&store, "", &ok).is_err());
+        assert!(!store.exists() || fs::read_dir(&store).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&d);
     }
 }

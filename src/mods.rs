@@ -260,7 +260,8 @@ fn modrinth_search(
     kind: Kind,
 ) -> Result<Vec<ModHit>> {
     let mut facets = vec![format!(r#"["project_type:{}"]"#, kind.modrinth_type())];
-    if kind != Kind::Modpack {
+    // an empty version means "any" (the shared mods are searched without a version)
+    if kind != Kind::Modpack && !mc.is_empty() {
         facets.push(format!(r#"["versions:{mc}"]"#));
     }
     if kind == Kind::Mod {
@@ -389,7 +390,7 @@ fn cf_search(
         ("sortField", "2".to_string()),
         ("sortOrder", "desc".to_string()),
     ];
-    if kind != Kind::Modpack {
+    if kind != Kind::Modpack && !mc.is_empty() {
         params.push(("gameVersion", mc.to_string()));
     }
     if kind == Kind::Mod {

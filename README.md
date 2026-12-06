@@ -11,9 +11,14 @@ A Minecraft launcher written in Rust. A single executable, no Electron and no in
 - **Modpacks**: search Modrinth or CurseForge and install a modpack as a new instance straight from the launcher
 - **Languages**: English, Russian and Ukrainian
 - **Updates**: the launcher tells you when a newer version is published on GitHub
+- **Fonts**: 25 fonts to choose from (24 built in, all with Latin and Cyrillic letters)
+- **Animations**: GIF avatars and an animated GIF background
 - **Accounts**: licensed accounts through Microsoft sign-in, offline and temporary accounts (created in the launcher, valid for 24 hours), with a choice of avatar: 11 character heads or the face of your skin
 - **Java**: the required version is picked or downloaded automatically
 - **Optimization**: Sodium (Fabric, Quilt, NeoForge) and OptiFine (Forge) are installed automatically
+- **Accounts**: a name of your own for every account (the nickname in the game does not change), preset heads and your own picture as the avatar
+- **Shared mods**: a set of mods for Forge, NeoForge and Quilt that is added to every new instance with that loader (the right version for each instance)
+- **Screenshots**: a gallery of the screenshots of the selected instance with a big view, Open folder and Delete
 - **Logs**: a log for every launch and a separate folder for every game crash; after a crash the launcher names the mod that most likely caused it
 - **Play time** per instance and a launch counter
 - **Custom images**: any background and your own icon (drag the file into the window)
@@ -39,6 +44,26 @@ CurseForge serves mods only with an API key. Get a free key at
 <https://console.curseforge.com> and paste it into **Settings → Mods**.
 Every user enters their own key: embedding a key into public builds is forbidden by the CurseForge rules.
 Modrinth works without a key.
+
+## Fonts
+
+**Settings → Appearance → Font** has 24 built-in fonts and the standard one: sans-serif, serif, monospace and a few display fonts. They all support Latin and Cyrillic. The licences of the fonts are in [`assets/fonts/LICENSES.md`](assets/fonts/LICENSES.md).
+
+## GIF avatars and background
+
+An account avatar can be a GIF (up to 5 MB): the launcher plays it. The interface background can be a GIF too (up to 15 MB, from 320×180 px); it is shown in reduced size and a GIF with a lot of frames is thinned out to save memory. Animations stop while the launcher window is not in focus.
+
+## Account names and avatars
+
+On the **Accounts** tab, **Rename** gives an account a name that the launcher shows instead of the nickname (for example "Main account" for `Player1`); the game still uses the nickname. **Avatar** lets you choose a preset head or your own picture: type its path or drag the file into the window. The picture is kept in the launcher folder and is shown in the launcher only.
+
+## Shared mods
+
+Open **Shared mods**, choose the tab of a mod loader (Forge, NeoForge or Quilt), search for a mod and press **Add**. When a new instance with that loader is launched for the first time, the launcher installs the newest file of every mod of the set for the Minecraft version of the instance. The option can be switched off in the instance form (Instances → Edit). A mod that has no file for the version is skipped and noted in the launch log.
+
+## Screenshots
+
+The **Screenshots** tab shows the pictures from the `screenshots` folder of the selected instance (the game takes them with F2), newest first. Click one for the big view.
 
 ## Crashes
 

@@ -184,6 +184,7 @@ pub fn run(
                 auto_perf: false,
                 playtime_secs: 0,
                 launches: 0,
+                shared_mods: false,
                 extra: Default::default(),
             },
             warnings,

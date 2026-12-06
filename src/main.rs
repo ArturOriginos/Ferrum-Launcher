@@ -1,12 +1,14 @@
 // In release builds on Windows we don't show a console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anim;
 mod app;
 mod avatar;
 mod config;
 mod crash;
 mod custom;
 mod export;
+mod fonts;
 mod i18n;
 mod i18n_data;
 mod icons;
@@ -21,6 +23,8 @@ mod mods;
 mod msauth;
 mod net;
 mod perf;
+mod shared;
+mod shots;
 mod skin;
 mod terms;
 mod theme;

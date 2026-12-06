@@ -4,6 +4,32 @@ Versions follow [SemVer](https://semver.org/): `0.MINOR.PATCH`.
 A new feature bumps MINOR (0.1.0 → 0.2.0), a fix bumps PATCH (0.1.0 → 0.1.1).
 Every version has a matching git tag `vX.Y.Z` and a release on GitHub.
 
+## [0.21.0] — fonts and animated pictures
+- **Font of the launcher** (Settings → Appearance → Font): 24 fonts are built in, plus the standard one, so 25 to choose from: sans-serif (Inter, Fira Sans, Fira Sans Light, Open Sans, Roboto, Carlito, Liberation Sans, DejaVu Sans, DejaVu Sans Condensed), display (Jura, Tektur, Arsenal SC, Poiret One, Comic Relief), serif (Lora, IBM Plex Serif, Liberation Serif, DejaVu Serif) and monospace (JetBrains Mono, IBM Plex Mono, Geist Mono, Liberation Mono, DejaVu Sans Mono, Anonymous Pro). Every one has Latin and Cyrillic letters (Russian and Ukrainian). The font changes at once, "Reset appearance" brings back the standard one
+- The chosen font goes in front of the standard fonts of the program, so a symbol that it lacks (an emoji, an arrow) is still shown. All fonts have free licences (SIL Open Font License, DejaVu/Bitstream Vera); the texts and copyrights are in `assets/fonts/LICENSES.md`. The fonts are packed in `assets/fonts/fonts.zip` (about 3.7 MB, the program grows by that much) and are used unmodified
+- **GIF avatars**: an account avatar can be an animated GIF (up to 5 MB, from 32×32 px). The file is kept as it is and played at 128×128 in the accounts list and in the side bar. A new still picture replaces the GIF and the other way round
+- **GIF background**: the interface background can be an animated GIF (up to 15 MB, from 320×180 to 4096×4096 px). It is decoded in the background and shown at most 854×480 so it does not eat the memory; a GIF with very many frames loses every second frame while the whole loop keeps its length and speed
+- Animations are played only while the launcher window is in focus (no work for the processor when you are in another window). Delays of 0.01 s are shown as 0.1 s, like browsers do
+- The drag-and-drop window accepts GIF files for "background" and "account avatar"; the icon and the skin still take PNG, JPG and WebP only
+- Tests for the GIF decoding (frames, delays, the memory limit, broken files), the player, the saved GIF avatar, the font list and archive, and that egui can read every font
+
+## [0.20.0] — account names and own avatars
+- **Name of an account**: the new **Rename** button gives an account a name of its own, for example "Main account" for the nickname `Player1`. The name is shown in the launcher (the accounts list and the account card in the side bar), the nickname moves to the small line under it. The game keeps using the nickname, so the UUID, the skin and the worlds do not change. Up to 32 characters; "Clear name" brings the nickname back
+- **Own avatar**: in **Avatar**, type the path to a picture (or drag the file into the window and choose "Use as account avatar") and press Apply. PNG, JPG or WebP up to 5 MB, from 32×32 px; a picture that is not square is cropped to a square in the middle and saved as 128×128. It appears as the tile "My picture" next to the preset heads and "Auto"; "Remove picture" takes it away
+- The picture is stored in the launcher folder (`avatars/`), is shown in the launcher only, and is deleted together with the account. The id of an account is checked before it is used in a file name
+- Pictures are resized in premultiplied colours, so transparent parts leave no dark edge (the same fix as for mod icons)
+- Old configs open as before: accounts without a name show the nickname
+- Tests for the name, its cleaning, the saved avatar, the refused pictures and ids, and the premultiplied colours
+
+## [0.19.0] — shared mods, screenshots, icon fix
+- **Shared mods** (new tab): a set of mods for each mod loader, with tabs **Forge**, **NeoForge** and **Quilt**. Search on Modrinth or CurseForge, press Add; Delete takes a mod out of the set
+- The set is added to every new instance with the same loader: on the first launch the newest file for the Minecraft version of THAT instance is installed (the set keeps projects, not files). The option "Shared mods" in the instance form is on for new instances and off for the old ones
+- Each mod is handled once per instance (a marker file in the instance), so a mod you deleted does not come back. A mod that has no file for the version is skipped and written to the launch log; a network problem is tried again at the next launch. A new mod added to the set later also reaches the existing instances that have the option on, at their next launch. Changing the Minecraft version or the loader of an instance starts it over
+- **Screenshots** (new tab): the gallery of the selected instance, newest first, 12 per page, only the pictures of the open page are loaded. Click a picture for the big view with previous / next, Open folder and Delete (with a confirmation; only a picture inside the folder can be deleted)
+- Fixed the dark line around mod icons: transparent pixels were averaged in as black when the icon was shrunk, and a frame was drawn around the icon. Icons are now shrunk in premultiplied colours, small pixel-art icons are enlarged without blurring, and the frame is gone
+- Search can work without a game version (used by the shared mods)
+- Tests for the icon edge, the set of shared mods, the marker file, the screenshot list and the safe delete, and for old configs without the new fields
+
 ## [0.18.0] — icons of installed files
 - The list of installed mods shows the icon of every mod next to its name, so mods can be told apart at a glance
 - The picture is taken from inside the file itself (the icon that the mod declares in `fabric.mod.json`, `quilt.mod.json`, `mods.toml` or `mcmod.info`), so it works for mods from any source and nothing is downloaded

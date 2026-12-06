@@ -1,6 +1,6 @@
 use crate::config::*;
 use crate::net::Progress;
-use crate::{crash, java, loaders, minecraft, msauth, perf, skin};
+use crate::{crash, java, loaders, minecraft, msauth, perf, shared, skin};
 use anyhow::{anyhow, Context, Result};
 use reqwest::blocking::Client;
 use std::{
@@ -106,6 +106,14 @@ fn run_inner(
                 }
                 Err(e) => note(log, &format!("Performance mods auto-install failed: {e:#}")),
             }
+        }
+    }
+
+    // The shared mods (Content → Shared mods): each one once per instance, errors are not critical.
+    if shared::has_pending(st, inst) {
+        progress.label("Installing the shared mods…");
+        for l in shared::install_for(http, st, inst) {
+            note(log, &l);
         }
     }
 

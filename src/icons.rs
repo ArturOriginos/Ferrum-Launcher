@@ -148,14 +148,109 @@ fn download(http: &Client, url: &str) -> Option<egui::ColorImage> {
 /// Decodes PNG / JPEG / WebP and shrinks it to a square of 64×64 pixels.
 fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
-    let small = img
-        .resize_to_fill(SIZE, SIZE, image::imageops::FilterType::Triangle)
-        .to_rgba8();
+    let small = shrink_premultiplied(&img, SIZE);
     let (w, h) = small.dimensions();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
+    Some(egui::ColorImage::from_rgba_premultiplied(
         [w as usize, h as usize],
         small.as_raw(),
     ))
+}
+
+/// Resizes to a square in premultiplied colours. A transparent pixel of a file is usually black;
+/// averaging it with the colour of its neighbour gave a dark line along the edge of the icon.
+/// Small pictures (pixel art) are enlarged without blurring.
+fn shrink_premultiplied(img: &image::DynamicImage, side: u32) -> image::RgbaImage {
+    let mut rgba = img.to_rgba8();
+    premultiply(&mut rgba);
+    let src = image::DynamicImage::ImageRgba8(rgba);
+    let filter = if src.width() < side || src.height() < side {
+        image::imageops::FilterType::Nearest
+    } else {
+        image::imageops::FilterType::Triangle
+    };
+    src.resize_to_fill(side, side, filter).to_rgba8()
+}
+
+/// Multiplies the colour of every pixel by its opacity ("premultiplied alpha"): the form in which
+/// pictures can be resized without a dark fringe around transparent parts.
+pub fn premultiply(img: &mut image::RgbaImage) {
+    for p in img.pixels_mut() {
+        let a = p.0[3] as u32;
+        for c in 0..3 {
+            p.0[c] = ((p.0[c] as u32 * a + 127) / 255) as u8;
+        }
+    }
+}
+
+/// The reverse of `premultiply`; colours that grew above the opacity after resizing are cut to 255.
+pub fn unpremultiply(img: &mut image::RgbaImage) {
+    for p in img.pixels_mut() {
+        let a = p.0[3] as u32;
+        if a == 0 {
+            p.0 = [0, 0, 0, 0];
+        } else if a < 255 {
+            for c in 0..3 {
+                p.0[c] = ((p.0[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// Screenshots are big: at most this many bytes of a file are read.
+const MAX_SHOT_BYTES: u64 = 40 * 1024 * 1024;
+
+/// The key under which a screenshot of the given size (the longer side) is kept.
+pub fn shot_key(p: &Path, max: u32) -> String {
+    format!("shot{max}:{}", p.display())
+}
+
+/// Decodes a picture and shrinks it (never enlarges it) so that it fits into `max`×`max` pixels.
+pub fn decode_fit(bytes: &[u8], max: u32) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || max == 0 {
+        return None;
+    }
+    let scale = (max as f32 / w.max(h) as f32).min(1.0);
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    let small = if (nw, nh) == (w, h) {
+        img.to_rgba8()
+    } else {
+        img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    };
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [nw as usize, nh as usize],
+        small.as_raw(),
+    ))
+}
+
+/// Loads screenshots (for example 320 pixels for the grid, 1600 for the big view) in the background.
+pub fn fetch_shots(paths: Vec<PathBuf>, max: u32, inbox: IconInbox, ctx: egui::Context) {
+    if paths.is_empty() {
+        return;
+    }
+    net::spawn_guarded(
+        |_| {},
+        move || {
+            paths.par_iter().for_each(|p| {
+                let Ok(f) = std::fs::File::open(p) else {
+                    return;
+                };
+                let mut bytes = Vec::new();
+                if f.take(MAX_SHOT_BYTES + 1).read_to_end(&mut bytes).is_err()
+                    || bytes.len() as u64 > MAX_SHOT_BYTES
+                {
+                    return;
+                }
+                if let Some(img) = decode_fit(&bytes, max) {
+                    inbox.push(shot_key(p, max), img);
+                    ctx.request_repaint();
+                }
+            });
+        },
+    );
 }
 
 #[cfg(test)]
@@ -250,6 +345,82 @@ mod tests {
         let k = file_key(Path::new("/m/a.jar"));
         assert!(k.starts_with("file:"));
         assert!(!allowed_url(&k));
+    }
+
+    #[test]
+    fn a_transparent_edge_gets_no_dark_line() {
+        // a red square in the middle of a transparent (black) picture
+        let mut src = image::RgbaImage::new(128, 128);
+        for y in 32..96 {
+            for x in 32..96 {
+                src.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mut cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(src)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+        let img = decode(&cur.into_inner()).expect("decodes");
+        let mut seen = 0;
+        for p in &img.pixels {
+            if p.a() > 0 {
+                seen += 1;
+                // premultiplied red: the red part is as strong as the opacity (no black mixed in)
+                assert!(p.r() as i32 + 2 >= p.a() as i32, "dark edge: r={} a={}", p.r(), p.a());
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn premultiplying_can_be_undone() {
+        let mut img = image::RgbaImage::new(3, 1);
+        img.put_pixel(0, 0, image::Rgba([200, 100, 50, 255]));
+        img.put_pixel(1, 0, image::Rgba([200, 100, 50, 128]));
+        img.put_pixel(2, 0, image::Rgba([9, 9, 9, 0]));
+        premultiply(&mut img);
+        assert_eq!(img.get_pixel(0, 0).0, [200, 100, 50, 255]);
+        assert_eq!(img.get_pixel(1, 0).0, [100, 50, 25, 128]);
+        assert_eq!(img.get_pixel(2, 0).0, [0, 0, 0, 0]);
+        unpremultiply(&mut img);
+        let p = img.get_pixel(1, 0).0;
+        assert!((p[0] as i32 - 200).abs() <= 2 && (p[1] as i32 - 100).abs() <= 2 && p[3] == 128, "{p:?}");
+        assert_eq!(img.get_pixel(0, 0).0, [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn small_pixel_art_is_enlarged_sharply() {
+        let mut src = image::RgbaImage::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                let c = if x < 8 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+                src.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        let mut cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(src)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+        let img = decode(&cur.into_inner()).expect("decodes");
+        // only two colours: nothing is blurred between the halves
+        let mut colours: Vec<[u8; 4]> = img.pixels.iter().map(|p| p.to_array()).collect();
+        colours.sort();
+        colours.dedup();
+        assert_eq!(colours.len(), 2);
+    }
+
+    #[test]
+    fn a_screenshot_is_shrunk_but_never_enlarged() {
+        let big = image::DynamicImage::ImageRgba8(image::RgbaImage::new(1920, 1080));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        big.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        let bytes = cur.into_inner();
+        let thumb = decode_fit(&bytes, 320).expect("decodes");
+        assert_eq!(thumb.size, [320, 180]);
+        let same = decode_fit(&bytes, 4000).expect("decodes");
+        assert_eq!(same.size, [1920, 1080]);
+        assert!(decode_fit(b"junk", 320).is_none());
+        assert_ne!(shot_key(Path::new("/s/a.png"), 320), shot_key(Path::new("/s/a.png"), 1600));
     }
 
     #[test]

@@ -140,7 +140,7 @@ impl Loader {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ModSource {
     Modrinth,
     CurseForge,
@@ -154,6 +154,18 @@ impl ModSource {
         }
     }
 }
+
+/// A mod of the shared set: it is added to every new instance with the same mod loader.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct SharedMod {
+    pub loader: Loader,
+    pub source: ModSource,
+    pub id: String,
+    pub title: String,
+}
+
+/// The mod loaders that have a tab in the shared mods.
+pub const SHARED_LOADERS: [Loader; 3] = [Loader::Forge, Loader::NeoForge, Loader::Quilt];
 
 // ---------- Settings ----------
 
@@ -194,6 +206,10 @@ pub struct Settings {
     pub has_icon: bool,
     /// Version of the accepted terms of use (empty = not accepted).
     pub accepted_terms: String,
+    /// The shared mods (Content → Shared mods).
+    pub shared_mods: Vec<SharedMod>,
+    /// The font of the launcher: an id from `fonts::FONTS`, empty = the standard font.
+    pub font: String,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -225,6 +241,8 @@ impl Default for Settings {
             bg_dim: 72,
             has_icon: false,
             accepted_terms: String::new(),
+            shared_mods: Vec::new(),
+            font: String::new(),
             extra: Extra::new(),
         }
     }
@@ -257,6 +275,9 @@ pub struct Instance {
     pub playtime_secs: u64,
     #[serde(default)]
     pub launches: u32,
+    /// Add the shared mods of this loader on the first launch. Old instances: off.
+    #[serde(default)]
+    pub shared_mods: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -289,6 +310,10 @@ pub struct Account {
     /// Id of a preset avatar (see `avatar.rs`). None = the face of the account's skin, or the first letter of the nickname.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// A name for the account that is shown in the launcher, for example "main account". The nickname
+    /// that the game uses does not change. Empty = the nickname is shown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     /// A licensed account signed in with Microsoft (the tokens live in `auth/<uuid>.json`, see `msauth.rs`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub microsoft: bool,
@@ -303,8 +328,18 @@ impl Account {
             uuid: offline_uuid(name),
             expires_at: ttl_secs.map(|t| now() + t),
             avatar: None,
+            title: String::new(),
             microsoft: false,
             extra: Extra::new(),
+        }
+    }
+
+    /// What the launcher shows for the account: its name if it has one, else the nickname.
+    pub fn display_name(&self) -> &str {
+        if self.title.is_empty() {
+            &self.name
+        } else {
+            &self.title
         }
     }
 
@@ -315,10 +350,20 @@ impl Account {
             uuid: uuid.to_string(),
             expires_at: None,
             avatar: None,
+            title: String::new(),
             microsoft: true,
             extra: Extra::new(),
         }
     }
+}
+
+/// The longest name of an account.
+pub const TITLE_MAX: usize = 32;
+
+/// Cleans a name typed by a person: no control characters, no spaces at the ends, at most `TITLE_MAX` characters.
+pub fn clean_title(raw: &str) -> String {
+    let no_control: String = raw.chars().filter(|c| !c.is_control()).collect();
+    no_control.trim().chars().take(TITLE_MAX).collect::<String>().trim().to_string()
 }
 
 fn is_false(b: &bool) -> bool {
@@ -460,6 +505,54 @@ mod tests {
             assert!((3..=16).contains(&n.len()), "{n}");
             assert!(n.chars().all(|c| c.is_ascii_alphanumeric()), "{n}");
         }
+    }
+
+    #[test]
+    fn an_account_name_is_separate_from_the_nickname() {
+        let mut a = Account::offline("Player1", None);
+        assert_eq!(a.display_name(), "Player1");
+        a.title = "Main account".to_string();
+        assert_eq!(a.display_name(), "Main account");
+        assert_eq!(a.name, "Player1");
+        // the game keeps using the nickname and the same uuid
+        assert_eq!(a.uuid, offline_uuid("Player1"));
+        // an old config has no name: the nickname is shown
+        let old: Account = serde_json::from_str(r#"{"name": "Steve", "uuid": "u1"}"#).unwrap();
+        assert_eq!(old.display_name(), "Steve");
+        // an empty name is not written to the file
+        let text = serde_json::to_string(&Account::offline("Alex", None)).unwrap();
+        assert!(!text.contains("title"));
+        let named: Account = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(named.title, "Main account");
+    }
+
+    #[test]
+    fn a_typed_name_is_cleaned() {
+        assert_eq!(clean_title("  Main account \n"), "Main account");
+        assert_eq!(clean_title("a\u{7}b"), "ab");
+        assert_eq!(clean_title("   "), "");
+        let long = "x".repeat(100);
+        assert_eq!(clean_title(&long).chars().count(), TITLE_MAX);
+        assert_eq!(clean_title("Основной аккаунт"), "Основной аккаунт");
+    }
+
+    #[test]
+    fn shared_mods_survive_a_save_and_old_configs_have_none() {
+        let old = r#"{"instances": [{"id": "a", "name": "A", "mc_version": "1.20.1", "loader": "Forge"}]}"#;
+        let cfg: Config = serde_json::from_str(old).unwrap();
+        assert!(!cfg.instances[0].shared_mods, "old instances must not get the shared mods");
+        assert!(cfg.settings.shared_mods.is_empty());
+
+        let mut cfg2 = Config::default();
+        cfg2.settings.shared_mods.push(SharedMod {
+            loader: Loader::Quilt,
+            source: ModSource::Modrinth,
+            id: "abc".into(),
+            title: "Abc".into(),
+        });
+        let text = serde_json::to_string(&cfg2).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.settings.shared_mods, cfg2.settings.shared_mods);
     }
 
     #[test]

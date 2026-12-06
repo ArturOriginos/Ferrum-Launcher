@@ -1,9 +1,13 @@
+use crate::anim;
 use crate::avatar;
 use crate::config::*;
 use crate::i18n::{self, tr, tr_dyn};
 use crate::custom;
 use crate::export;
 use crate::import;
+use crate::fonts;
+use crate::shared;
+use crate::shots;
 use crate::skin;
 use crate::launch;
 use crate::minecraft::{self, McVersion};
@@ -28,6 +32,8 @@ use std::time::Duration;
 enum Tab {
     Instances,
     Mods,
+    Shared,
+    Screenshots,
     Accounts,
     Settings,
 }
@@ -37,6 +43,7 @@ enum CustomKind {
     Background,
     Icon,
     Skin,
+    Avatar,
 }
 
 struct ImportState {
@@ -68,7 +75,14 @@ struct InstanceForm {
     jvm: String,
     snapshots: bool,
     auto_perf: bool,
+    shared_mods: bool,
 }
+
+/// Screenshots on one page of the gallery, the size of a picture in the grid and in the big view.
+const SHOTS_PER_PAGE: usize = 12;
+const SHOT_THUMB: u32 = 320;
+const SHOT_BIG: u32 = 1600;
+const SHOT_CELL: egui::Vec2 = egui::vec2(232.0, 131.0);
 
 pub struct App {
     cfg: Config,
@@ -112,6 +126,10 @@ pub struct App {
 
     // custom images
     bg_tex: Option<egui::TextureHandle>,
+    bg_player: Option<anim::Player>,
+    bg_slot: Slot<Option<anim::Anim>>,
+    avatar_players: std::collections::HashMap<String, anim::Player>,
+    applied_font: String,
     bg_path_input: String,
     icon_path_input: String,
     custom_msg: Option<(bool, String)>,
@@ -154,6 +172,29 @@ pub struct App {
     skin_edit: Option<String>,
     skin_path_input: String,
     skin_msg: Option<(bool, String)>,
+    own_avatars: std::collections::HashMap<String, egui::TextureHandle>,
+    avatar_path_input: String,
+    avatar_msg: Option<(bool, String)>,
+    title_edit: Option<String>,
+    title_input: String,
+
+    // shared mods
+    shared_tab: Loader,
+    shared_query: String,
+    shared_results: Vec<ModHit>,
+    shared_slot: Slot<Result<Vec<ModHit>, String>>,
+    shared_busy: bool,
+    shared_msg: String,
+
+    // screenshots
+    shots: Vec<shots::Shot>,
+    shots_for: Option<String>,
+    shot_page: usize,
+    shot_open: Option<String>,
+    shot_confirm: Option<String>,
+    shot_msg: String,
+    shot_tex: std::collections::HashMap<String, egui::TextureHandle>,
+    shot_requested: std::collections::HashSet<String>,
 }
 
 impl App {
@@ -168,6 +209,8 @@ impl App {
         let accent0 = accent_of(&cfg.settings);
         theme::apply(&cc.egui_ctx, accent0);
         cc.egui_ctx.set_zoom_factor(cfg.settings.ui_scale);
+        fonts::apply(&cc.egui_ctx, &cfg.settings.font);
+        let applied_font = cfg.settings.font.clone();
 
         let versions_slot: Slot<Result<Vec<McVersion>, String>> = Slot::new();
         {
@@ -216,6 +259,10 @@ impl App {
             icon,
             terms_checked: false,
             bg_tex: None,
+            bg_player: None,
+            bg_slot: Slot::new(),
+            avatar_players: std::collections::HashMap::new(),
+            applied_font,
             bg_path_input: String::new(),
             icon_path_input: String::new(),
             custom_msg: None,
@@ -258,12 +305,32 @@ impl App {
             skin_edit: None,
             skin_path_input: String::new(),
             skin_msg: None,
+            own_avatars: std::collections::HashMap::new(),
+            avatar_path_input: String::new(),
+            avatar_msg: None,
+            title_edit: None,
+            title_input: String::new(),
+            shared_tab: Loader::Forge,
+            shared_query: String::new(),
+            shared_results: Vec::new(),
+            shared_slot: Slot::new(),
+            shared_busy: false,
+            shared_msg: String::new(),
+            shots: Vec::new(),
+            shots_for: None,
+            shot_page: 0,
+            shot_open: None,
+            shot_confirm: None,
+            shot_msg: String::new(),
+            shot_tex: std::collections::HashMap::new(),
+            shot_requested: std::collections::HashSet::new(),
             running_inst: None,
             counted_secs: 0,
         };
         let uuids: Vec<String> = app.cfg.accounts.iter().map(|a| a.uuid.clone()).collect();
         for u in uuids {
             app.reload_face(&cc.egui_ctx, &u);
+            app.reload_own_avatar(&cc.egui_ctx, &u);
         }
         if app.cfg.settings.has_icon {
             app.reload_icon(&cc.egui_ctx);
@@ -294,11 +361,53 @@ impl App {
     }
 
     fn reload_bg(&mut self, ctx: &egui::Context) {
-        self.bg_tex = if self.cfg.settings.has_bg {
-            custom::load_bg().map(|img| ctx.load_texture("app-bg", img, egui::TextureOptions::LINEAR))
+        self.bg_player = None;
+        self.bg_tex = None;
+        if !self.cfg.settings.has_bg {
+            return;
+        }
+        if custom::bg_is_gif() {
+            // decoding the frames takes a moment: it runs in the background and the picture
+            // appears when it is ready
+            let slot = self.bg_slot.clone();
+            let slot2 = slot.clone();
+            net::spawn_guarded(move |_| slot2.put(None), move || slot.put(custom::load_bg_gif()));
         } else {
-            None
-        };
+            self.bg_tex = custom::load_bg()
+                .map(|img| ctx.load_texture("app-bg", img, egui::TextureOptions::LINEAR));
+        }
+    }
+
+    /// Moves the animated pictures (GIF avatars and background) to their next frame when it is due.
+    fn tick_animations(&mut self, ctx: &egui::Context) {
+        if self.avatar_players.is_empty() && self.bg_player.is_none() {
+            return;
+        }
+        // nothing moves in a window that is not in focus: this saves the processor
+        if ctx.input(|i| i.viewport().focused) == Some(false) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut wait: Option<std::time::Duration> = None;
+        for (uuid, p) in self.avatar_players.iter_mut() {
+            if p.tick(now) {
+                if let Some(t) = self.own_avatars.get_mut(uuid) {
+                    t.set(egui::ImageData::Color(p.frame()), egui::TextureOptions::LINEAR);
+                }
+            }
+            wait = earliest(wait, p.wait(now));
+        }
+        if let Some(p) = self.bg_player.as_mut() {
+            if p.tick(now) {
+                if let Some(t) = self.bg_tex.as_mut() {
+                    t.set(egui::ImageData::Color(p.frame()), egui::TextureOptions::LINEAR);
+                }
+            }
+            wait = earliest(wait, p.wait(now));
+        }
+        if let Some(w) = wait {
+            ctx.request_repaint_after(w);
+        }
     }
 
     fn set_custom(&mut self, ctx: &egui::Context, kind: CustomKind, path: &str) {
@@ -339,6 +448,16 @@ impl App {
                 self.skin_edit = Some(uuid);
                 self.tab = Tab::Accounts;
             }
+            CustomKind::Avatar => {
+                let Some(uuid) = self.cfg.selected_account.clone() else {
+                    self.custom_msg = Some((false, tr("Create and select an account first").to_string()));
+                    return;
+                };
+                self.avatar_path_input = path.to_string();
+                self.apply_avatar(ctx, &uuid, false);
+                self.avatar_edit = Some(uuid);
+                self.tab = Tab::Accounts;
+            }
         }
     }
 
@@ -356,7 +475,7 @@ impl App {
                 self.reload_icon(ctx);
                 self.custom_msg = Some((true, tr("Default icon restored").to_string()));
             }
-            CustomKind::Skin => {}
+            CustomKind::Skin | CustomKind::Avatar => {}
         }
         self.dirty = true;
     }
@@ -387,6 +506,9 @@ impl App {
                     }
                     if ui.button(tr("Use as skin")).clicked() {
                         choice = Some(Some(CustomKind::Skin));
+                    }
+                    if ui.button(tr("Use as account avatar")).clicked() {
+                        choice = Some(Some(CustomKind::Avatar));
                     }
                     if ui.button(tr("Cancel")).clicked() {
                         choice = Some(None);
@@ -543,11 +665,63 @@ impl App {
 
     /// The picture shown for an account: the chosen preset avatar, else the face of its skin.
     fn face_of(&self, a: &Account) -> Option<egui::TextureId> {
-        a.avatar
-            .as_deref()
-            .and_then(|id| self.avatar_tex.get(id))
+        let own = if a.avatar.as_deref() == Some(avatar::CUSTOM_ID) {
+            self.own_avatars.get(&a.uuid)
+        } else {
+            None
+        };
+        own.or_else(|| a.avatar.as_deref().and_then(|id| self.avatar_tex.get(id)))
             .or_else(|| self.faces.get(&a.uuid))
             .map(|t| t.id())
+    }
+
+    /// (Re)loads the picture that the person chose for an account, or forgets it if the file is gone.
+    fn reload_own_avatar(&mut self, ctx: &egui::Context, uuid: &str) {
+        self.avatar_players.remove(uuid);
+        match avatar::load_custom(uuid) {
+            Some(a) => {
+                let t = ctx.load_texture(
+                    format!("own-avatar-{uuid}"),
+                    egui::ImageData::Color(a.frames[0].clone()),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.own_avatars.insert(uuid.to_string(), t);
+                if a.is_animated() {
+                    self.avatar_players.insert(uuid.to_string(), anim::Player::new(a));
+                }
+            }
+            None => {
+                self.own_avatars.remove(uuid);
+            }
+        }
+    }
+
+    /// Takes the picture from `avatar_path_input` for the account (or removes the picture).
+    fn apply_avatar(&mut self, ctx: &egui::Context, uuid: &str, remove: bool) {
+        if remove {
+            avatar::remove_custom(uuid);
+            self.reload_own_avatar(ctx, uuid);
+            if let Some(a) = self.cfg.accounts.iter_mut().find(|a| a.uuid == uuid) {
+                if a.avatar.as_deref() == Some(avatar::CUSTOM_ID) {
+                    a.avatar = None;
+                }
+            }
+            self.avatar_msg = Some((true, tr("Picture removed").to_string()));
+            self.dirty = true;
+            return;
+        }
+        let p = self.avatar_path_input.clone();
+        match avatar::set_custom(uuid, Path::new(p.trim().trim_matches('"'))) {
+            Ok(()) => {
+                self.reload_own_avatar(ctx, uuid);
+                if let Some(a) = self.cfg.accounts.iter_mut().find(|a| a.uuid == uuid) {
+                    a.avatar = Some(avatar::CUSTOM_ID.to_string());
+                }
+                self.avatar_msg = Some((true, tr("Avatar applied").to_string()));
+                self.dirty = true;
+            }
+            Err(e) => self.avatar_msg = Some((false, format!("{e:#}"))),
+        }
     }
 
     fn reload_face(&mut self, ctx: &egui::Context, uuid: &str) {
@@ -805,6 +979,37 @@ impl App {
                 Err(e) => self.msg = tr_dyn(&format!("Could not load the version list: {e}")),
             }
         }
+        if let Some(r) = self.bg_slot.take() {
+            if self.cfg.settings.has_bg && custom::bg_is_gif() {
+                match r {
+                    Some(a) => {
+                        self.bg_tex = Some(ctx.load_texture(
+                            "app-bg",
+                            egui::ImageData::Color(a.frames[0].clone()),
+                            egui::TextureOptions::LINEAR,
+                        ));
+                        self.bg_player = a.is_animated().then(|| anim::Player::new(a));
+                    }
+                    None => self.custom_msg = Some((false, tr("The GIF could not be read").to_string())),
+                }
+            }
+        }
+        if let Some(r) = self.shared_slot.take() {
+            self.shared_busy = false;
+            match r {
+                Ok(v) => {
+                    self.shared_msg = if v.is_empty() {
+                        tr("Nothing found").to_string()
+                    } else {
+                        tr_dyn(&format!("Found: {}", v.len()))
+                    };
+                    let urls: Vec<String> = v.iter().filter_map(|h| h.icon_url.clone()).collect();
+                    self.shared_results = v;
+                    self.request_icons(ctx, urls);
+                }
+                Err(e) => self.shared_msg = tr_dyn(&format!("Error: {e}")),
+            }
+        }
         if let Some(r) = self.mod_search_slot.take() {
             self.mod_busy = false;
             match r {
@@ -955,6 +1160,7 @@ impl App {
             jvm: String::new(),
             snapshots: false,
             auto_perf: true,
+            shared_mods: true,
         }
     }
 
@@ -970,6 +1176,7 @@ impl App {
             jvm: i.jvm_args.clone(),
             snapshots: false,
             auto_perf: i.auto_perf,
+            shared_mods: i.shared_mods,
         }
     }
 
@@ -983,6 +1190,11 @@ impl App {
         match &f.editing {
             Some(id) => {
                 if let Some(i) = self.cfg.instances.iter_mut().find(|i| &i.id == id) {
+                    // other Minecraft version or loader: the shared mods have to be fetched again
+                    if i.mc_version != f.mc.trim() || i.loader != f.loader {
+                        shared::reset_marker(&i.dir());
+                    }
+                    i.shared_mods = f.shared_mods;
                     i.name = name;
                     i.mc_version = f.mc.trim().to_string();
                     i.loader = f.loader;
@@ -1008,6 +1220,7 @@ impl App {
                     auto_perf: f.auto_perf,
                     playtime_secs: 0,
                     launches: 0,
+                    shared_mods: f.shared_mods,
                     extra: Default::default(),
                 };
                 let _ = std::fs::create_dir_all(inst.mods_dir());
@@ -1196,7 +1409,12 @@ impl App {
         let face = self.selected_account().and_then(|a| self.face_of(a));
         let acc = self
             .selected_account()
-            .map(|a| (a.name.clone(), account_kind(a)));
+            .map(|a| {
+                let kind = account_kind(a);
+                // with a name of its own the nickname moves to the small line
+                let sub = if a.title.is_empty() { kind } else { format!("{}  •  {}", a.name, kind) };
+                (a.display_name().to_string(), sub)
+            });
         egui::SidePanel::left("side")
             .exact_width(230.0)
             .resizable(false)
@@ -1215,6 +1433,8 @@ impl App {
                 for (tab, icon, label) in [
                     (Tab::Instances, Icon::Grid, tr("Instances")),
                     (Tab::Mods, Icon::Download, tr("Content")),
+                    (Tab::Shared, Icon::Layers, tr("Shared mods")),
+                    (Tab::Screenshots, Icon::Image, tr("Screenshots")),
                     (Tab::Accounts, Icon::User, tr("Accounts")),
                     (Tab::Settings, Icon::Sliders, tr("Settings")),
                 ] {
@@ -1421,6 +1641,8 @@ impl App {
                     .show(ui, |ui| match self.tab {
                         Tab::Instances => self.page_instances(ui),
                         Tab::Mods => self.page_mods(ui),
+                        Tab::Shared => self.page_shared(ui),
+                        Tab::Screenshots => self.page_screenshots(ui),
                         Tab::Accounts => self.page_accounts(ui),
                         Tab::Settings => self.page_settings(ui),
                     });
@@ -1639,6 +1861,13 @@ impl App {
                         ui.checkbox(
                             &mut form.auto_perf,
                             tr("Install automatically: Sodium (Fabric, Quilt, NeoForge) or OptiFine (Forge)"),
+                        );
+                        ui.end_row();
+
+                        ui.label(tr("Shared mods"));
+                        ui.checkbox(
+                            &mut form.shared_mods,
+                            tr("Add the mods of the shared set (Forge, NeoForge, Quilt) on the first launch"),
                         );
                         ui.end_row();
                     });
@@ -2082,20 +2311,463 @@ impl App {
         }
     }
 
+
+    // ---------- “Shared mods” page ----------
+
+    fn start_shared_search(&mut self) {
+        self.shared_busy = true;
+        self.shared_msg = tr("Searching…").into();
+        let http = self.http.clone();
+        let slot = self.shared_slot.clone();
+        let source = self.cfg.settings.mod_source;
+        let key = mods::curseforge_key(&self.cfg.settings.curseforge_key);
+        let q = self.shared_query.trim().to_string();
+        let loader = self.shared_tab;
+        let slot2 = slot.clone();
+        net::spawn_guarded(
+            move |m| slot2.put(Err(m)),
+            move || {
+                // no game version: the set is for instances of any version
+                let r = mods::search(&http, source, &key, &q, "", loader, mods::Kind::Mod)
+                    .map_err(|e| format!("{e:#}"));
+                slot.put(r);
+            },
+        );
+    }
+
+    /// The set of mods that is added to every new instance, one tab for each mod loader.
+    fn page_shared(&mut self, ui: &mut egui::Ui) {
+        let accent = self.accent();
+        ui.heading(tr("Shared mods"));
+        ui.label(muted(tr(
+            "Mods of this set are added to every new instance with the same mod loader: when the instance is launched for the first time, the newest file for its Minecraft version is installed. Existing instances with this option on get new mods of the set at their next launch.",
+        )));
+        ui.add_space(6.0);
+
+        let mut tab_changed = false;
+        ui.horizontal(|ui| {
+            for l in SHARED_LOADERS {
+                if ui.selectable_value(&mut self.shared_tab, l, l.label()).changed() {
+                    tab_changed = true;
+                }
+            }
+        });
+        if tab_changed {
+            self.shared_results.clear();
+            self.shared_msg.clear();
+        }
+        let loader = self.shared_tab;
+
+        // the set of this loader
+        let mine: Vec<(usize, SharedMod)> = self
+            .cfg
+            .settings
+            .shared_mods
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, m)| m.loader == loader)
+            .collect();
+        ui.add_space(6.0);
+        ui.label(RichText::new(tr_dyn(&format!("In this set: {}", mine.len()))).strong());
+        if mine.is_empty() {
+            ui.label(muted(tr("The set is empty. Find a mod below and press \"Add\".")));
+        }
+        let mut remove: Option<usize> = None;
+        for (idx, m) in &mine {
+            card_frame(false, accent).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&m.title).strong());
+                    ui.label(muted(m.source.label()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(tr("Delete")).clicked() {
+                            remove = Some(*idx);
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(i) = remove {
+            if i < self.cfg.settings.shared_mods.len() {
+                self.cfg.settings.shared_mods.remove(i);
+                self.dirty = true;
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new(tr("Find mods")).strong());
+        ui.horizontal(|ui| {
+            ui.label(tr("Source:"));
+            for src in [ModSource::Modrinth, ModSource::CurseForge] {
+                if ui
+                    .selectable_value(&mut self.cfg.settings.mod_source, src, src.label())
+                    .changed()
+                {
+                    self.dirty = true;
+                    self.shared_results.clear();
+                    self.shared_msg.clear();
+                }
+            }
+        });
+        let cf_missing = self.cfg.settings.mod_source == ModSource::CurseForge
+            && mods::curseforge_key(&self.cfg.settings.curseforge_key).is_empty();
+        if cf_missing {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr("CurseForge needs an API key (free, console.curseforge.com)."))
+                        .color(theme::WARN),
+                );
+                if ui.button(tr("Open settings")).clicked() {
+                    self.tab = Tab::Settings;
+                }
+            });
+        }
+        let mut go = false;
+        ui.horizontal(|ui| {
+            let te = ui.add(
+                TextEdit::singleline(&mut self.shared_query)
+                    .hint_text(tr("Mod name: sodium, jei, create…"))
+                    .desired_width(380.0),
+            );
+            if accent_btn(ui, tr("Search"), accent).clicked() {
+                go = true;
+            }
+            if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = true;
+            }
+        });
+        if go && !self.shared_busy && !cf_missing {
+            self.start_shared_search();
+        }
+        if !self.shared_msg.is_empty() {
+            ui.label(muted(tr_dyn(&self.shared_msg)));
+        }
+
+        let in_set: std::collections::HashSet<(ModSource, String)> = mine
+            .iter()
+            .map(|(_, m)| (m.source, m.id.clone()))
+            .collect();
+        let mut add: Option<ModHit> = None;
+        for hit in self.shared_results.clone() {
+            let icon = hit
+                .icon_url
+                .as_ref()
+                .and_then(|u| self.mod_icons.get(u))
+                .map(|t| t.id());
+            let added = in_set.contains(&(hit.source, hit.id.clone()));
+            card_frame(false, accent).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    mod_icon(ui, &hit.title, icon, 48.0, false);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&hit.title).size(16.0).strong());
+                            ui.label(muted(tr_dyn(&format!(
+                                "{}  •  {} downloads",
+                                hit.author,
+                                fmt_num(hit.downloads)
+                            ))));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if added {
+                                    ui.add_enabled(false, egui::Button::new(tr("Added")));
+                                } else {
+                                    let b = egui::Button::new(
+                                        RichText::new(tr("Add")).color(theme::on_accent(accent)),
+                                    )
+                                    .fill(accent);
+                                    if ui.add(b).clicked() {
+                                        add = Some(hit.clone());
+                                    }
+                                }
+                            });
+                        });
+                        let d: String = hit.description.chars().take(180).collect();
+                        ui.label(muted(d));
+                    });
+                });
+            });
+        }
+        if let Some(h) = add {
+            let m = SharedMod {
+                loader,
+                source: h.source,
+                id: h.id,
+                title: h.title,
+            };
+            if !self.cfg.settings.shared_mods.contains(&m) {
+                self.cfg.settings.shared_mods.push(m);
+                self.dirty = true;
+            }
+        }
+    }
+
+    // ---------- “Screenshots” page ----------
+
+    /// The gallery of the selected instance: thumbnails, pages and a big view on click.
+    fn page_screenshots(&mut self, ui: &mut egui::Ui) {
+        let accent = self.accent();
+        ui.heading(tr("Screenshots"));
+        let Some(inst) = self.selected_instance().cloned() else {
+            ui.label(muted(tr("First select an instance on the \"Instances\" tab.")));
+            return;
+        };
+        let dir = shots::dir_of(&inst);
+
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            if ui.button(tr("Open folder")).clicked() {
+                open_path(&dir);
+            }
+            if ui.button(tr("Refresh")).clicked() {
+                refresh = true;
+            }
+        });
+        if refresh || self.shots_for.as_deref() != Some(inst.id.as_str()) {
+            self.shots = shots::list(&dir);
+            self.shots_for = Some(inst.id.clone());
+            self.shot_page = 0;
+            self.shot_open = None;
+            self.shot_confirm = None;
+            self.shot_msg.clear();
+            self.shot_tex.clear();
+            self.shot_requested.clear();
+        }
+        ui.label(muted(tr_dyn(&format!(
+            "{}  •  screenshots: {}",
+            inst.name,
+            self.shots.len()
+        ))));
+        if !self.shot_msg.is_empty() {
+            ui.label(muted(tr_dyn(&self.shot_msg)));
+        }
+        if self.shots.is_empty() {
+            ui.add_space(8.0);
+            ui.label(muted(tr("No screenshots yet. Press F2 in the game to take one.")));
+            return;
+        }
+
+        let total = self.shots.len();
+        let pages = ((total + SHOTS_PER_PAGE - 1) / SHOTS_PER_PAGE).max(1);
+        self.shot_page = self.shot_page.min(pages - 1);
+        if pages > 1 {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.shot_page > 0, egui::Button::new(tr("Previous"))).clicked() {
+                    self.shot_page -= 1;
+                }
+                ui.label(tr_dyn(&format!("Page {} of {}", self.shot_page + 1, pages)));
+                if ui
+                    .add_enabled(self.shot_page + 1 < pages, egui::Button::new(tr("Next")))
+                    .clicked()
+                {
+                    self.shot_page += 1;
+                }
+            });
+        }
+        let from = self.shot_page * SHOTS_PER_PAGE;
+        let to = (from + SHOTS_PER_PAGE).min(total);
+
+        // only the pictures of this page are loaded
+        if self.shot_tex.len() > 400 {
+            self.shot_tex.clear();
+            self.shot_requested.clear();
+        }
+        let wanted: Vec<std::path::PathBuf> = self.shots[from..to]
+            .iter()
+            .filter(|s| self.shot_requested.insert(icons::shot_key(&s.path, SHOT_THUMB)))
+            .map(|s| s.path.clone())
+            .collect();
+        icons::fetch_shots(wanted, SHOT_THUMB, self.icon_inbox.clone(), ui.ctx().clone());
+
+        ui.add_space(6.0);
+        let cols = (((ui.available_width() + 10.0) / (SHOT_CELL.x + 10.0)).floor() as usize).max(1);
+        let mut open: Option<String> = None;
+        egui::Grid::new("shots_grid").spacing([10.0, 10.0]).show(ui, |ui| {
+            for (n, s) in self.shots[from..to].iter().enumerate() {
+                let tex = self
+                    .shot_tex
+                    .get(&icons::shot_key(&s.path, SHOT_THUMB))
+                    .map(|t| (t.id(), t.size_vec2()));
+                let (rect, resp) = ui.allocate_exact_size(SHOT_CELL, Sense::click());
+                let p = ui.painter();
+                p.rect_filled(rect, theme::round(8.0), theme::surface());
+                match tex {
+                    Some((id, size)) => {
+                        let k = (SHOT_CELL.x / size.x).min(SHOT_CELL.y / size.y);
+                        let r = egui::Rect::from_center_size(rect.center(), size * k);
+                        p.image(
+                            id,
+                            r,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    None => {
+                        p.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "…",
+                            FontId::proportional(22.0),
+                            theme::muted(),
+                        );
+                    }
+                }
+                if resp.hovered() {
+                    p.rect_stroke(rect, theme::round(8.0), Stroke::new(2.0, accent));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    open = Some(s.name.clone());
+                }
+                resp.on_hover_text(&s.name);
+                if (n + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+        if open.is_some() {
+            self.shot_open = open;
+            self.shot_confirm = None;
+        }
+    }
+
+    /// The big view of one screenshot with “previous / next / delete”.
+    fn shot_viewer(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.shot_open.clone() else {
+            return;
+        };
+        let Some(idx) = self.shots.iter().position(|s| s.name == name) else {
+            self.shot_open = None;
+            return;
+        };
+        let shot = self.shots[idx].clone();
+        let key = icons::shot_key(&shot.path, SHOT_BIG);
+        if self.shot_requested.insert(key.clone()) {
+            icons::fetch_shots(vec![shot.path.clone()], SHOT_BIG, self.icon_inbox.clone(), ctx.clone());
+        }
+        let tex = self.shot_tex.get(&key).map(|t| (t.id(), t.size_vec2()));
+        let accent = self.accent();
+        let confirming = self.shot_confirm.as_deref() == Some(name.as_str());
+        let (mut close, mut step, mut ask, mut delete, mut cancel, mut folder) =
+            (false, 0i32, false, false, false, false);
+        let screen = ctx.screen_rect();
+        let max_w = (screen.width() - 140.0).clamp(300.0, 1100.0);
+        let max_h = (screen.height() - 230.0).clamp(200.0, 700.0);
+        egui::Window::new(tr("Screenshot"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                match tex {
+                    Some((id, size)) => {
+                        let k = (max_w / size.x).min(max_h / size.y).min(1.0);
+                        ui.add(egui::Image::new((id, size * k)));
+                    }
+                    None => {
+                        ui.allocate_space(vec2(max_w.min(640.0), 240.0));
+                        ui.label(muted(tr("Loading…")));
+                    }
+                }
+                ui.label(muted(&shot.name));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(idx > 0, egui::Button::new(tr("Next"))).clicked() {
+                        step = -1; // the list is newest first: “next” is the newer one
+                    }
+                    if ui
+                        .add_enabled(idx + 1 < self.shots.len(), egui::Button::new(tr("Previous")))
+                        .clicked()
+                    {
+                        step = 1;
+                    }
+                    if ui.button(tr("Open folder")).clicked() {
+                        folder = true;
+                    }
+                    if confirming {
+                        ui.label(RichText::new(tr("Delete this screenshot?")).color(theme::DANGER));
+                        if ui.button(tr("Delete")).clicked() {
+                            delete = true;
+                        }
+                        if ui.button(tr("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    } else if ui.button(tr("Delete")).clicked() {
+                        ask = true;
+                    }
+                    if accent_btn(ui, tr("Close"), accent).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if folder {
+            if let Some(d) = shot.path.parent() {
+                open_path(d);
+            }
+        }
+        if ask {
+            self.shot_confirm = Some(name.clone());
+        }
+        if cancel {
+            self.shot_confirm = None;
+        }
+        let mut next: Option<String> = Some(name.clone());
+        if step != 0 {
+            let to = (idx as i32 + step).clamp(0, self.shots.len() as i32 - 1) as usize;
+            next = Some(self.shots[to].name.clone());
+        }
+        if delete {
+            let dir = shot.path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            match shots::delete(&dir, &name) {
+                Ok(()) => {
+                    self.shots.remove(idx);
+                    self.shot_tex.remove(&icons::shot_key(&shot.path, SHOT_THUMB));
+                    self.shot_requested.remove(&icons::shot_key(&shot.path, SHOT_THUMB));
+                    // show the neighbour, or close the view when it was the last picture
+                    next = if self.shots.is_empty() {
+                        None
+                    } else {
+                        Some(self.shots[idx.min(self.shots.len() - 1)].name.clone())
+                    };
+                    self.shot_confirm = None;
+                    self.shot_msg.clear();
+                }
+                Err(e) => {
+                    self.shot_msg = tr_dyn(&format!("The file could not be deleted: {e}"));
+                    self.shot_confirm = None;
+                }
+            }
+        }
+        if close {
+            next = None;
+        }
+        if next.as_deref() != Some(name.as_str()) {
+            // the big picture is not needed any more
+            self.shot_tex.remove(&key);
+            self.shot_requested.remove(&key);
+            self.shot_confirm = None;
+            self.shot_open = next;
+        }
+    }
+
     // ---------- “Accounts” page ----------
 
     /// Starts downloading the icons of the search results that are not loaded yet.
     fn fetch_icons(&mut self, ctx: &egui::Context) {
+        let urls: Vec<String> = self.mod_results.iter().filter_map(|h| h.icon_url.clone()).collect();
+        self.request_icons(ctx, urls);
+    }
+
+    /// Starts loading the icons that were not requested yet (only trusted hosts are contacted).
+    fn request_icons(&mut self, ctx: &egui::Context, candidates: Vec<String>) {
         if self.mod_icons.len() > 300 {
             self.mod_icons.clear();
             self.mod_icon_requested.clear();
         }
         let mut urls = Vec::new();
-        for h in &self.mod_results {
-            if let Some(u) = &h.icon_url {
-                if icons::allowed_url(u) && self.mod_icon_requested.insert(u.clone()) {
-                    urls.push(u.clone());
-                }
+        for u in candidates {
+            if icons::allowed_url(&u) && self.mod_icon_requested.insert(u.clone()) {
+                urls.push(u);
             }
         }
         icons::fetch(self.http.clone(), urls, self.icon_inbox.clone(), ctx.clone());
@@ -2103,9 +2775,14 @@ impl App {
 
     /// Turns the icons that arrived from the background threads into textures.
     fn poll_icons(&mut self, ctx: &egui::Context) {
-        for (url, img) in self.icon_inbox.drain() {
-            let t = ctx.load_texture(format!("mod-icon-{url}"), img, egui::TextureOptions::LINEAR);
-            self.mod_icons.insert(url, t);
+        for (key, img) in self.icon_inbox.drain() {
+            let t = ctx.load_texture(format!("mod-icon-{key}"), img, egui::TextureOptions::LINEAR);
+            // screenshots have their own keys (`shot320:…`), everything else is an icon
+            if key.starts_with("shot") {
+                self.shot_tex.insert(key, t);
+            } else {
+                self.mod_icons.insert(key, t);
+            }
         }
     }
 
@@ -2274,6 +2951,9 @@ impl App {
         let mut toggle_avatar: Option<String> = None;
         let mut avatar_pick: Option<(String, Option<String>)> = None; // (account, preset id; None = auto)
         let mut skin_action: Option<(String, bool)> = None; // (account, true = remove)
+        let mut avatar_action: Option<(String, bool)> = None; // (account, true = remove the picture)
+        let mut toggle_title: Option<String> = None;
+        let mut title_action: Option<(String, Option<String>)> = None; // (account, Some(new name) = save, None = cancel)
         for a in &accounts {
             let selected = self.cfg.selected_account.as_deref() == Some(a.uuid.as_str());
             let face = self.face_of(a);
@@ -2282,7 +2962,7 @@ impl App {
                 ui.horizontal(|ui| {
                     avatar(ui, &a.name, accent, 40.0, face);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&a.name).size(17.0).color(theme::text()));
+                        ui.label(RichText::new(a.display_name()).size(17.0).color(theme::text()));
                         let kind = match a.expires_at {
                             Some(e) => {
                                 let s = e.saturating_sub(now());
@@ -2290,7 +2970,8 @@ impl App {
                             }
                             None => account_kind(a),
                         };
-                        ui.label(muted(kind));
+                        // with a name of its own, the nickname is shown on the small line
+                        ui.label(muted(if a.title.is_empty() { kind } else { format!("{}  •  {}", a.name, kind) }));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(tr("Delete")).clicked() {
@@ -2303,12 +2984,42 @@ impl App {
                         if ui.button(tr("Avatar")).clicked() {
                             toggle_avatar = Some(a.uuid.clone());
                         }
+                        if ui.button(tr("Rename")).clicked() {
+                            toggle_title = Some(a.uuid.clone());
+                        }
                         if !selected && ui.button(tr("Select")).clicked() {
                             sel = Some(a.uuid.clone());
                         }
                     });
                 });
             });
+            if self.title_edit.as_deref() == Some(a.uuid.as_str()) {
+                card_frame(false, accent).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(tr("Account name")).size(16.0).color(theme::text()));
+                    ui.label(muted(
+                        tr("The name is shown in the launcher only. The nickname in the game does not change."),
+                    ));
+                    let te = ui.add(
+                        TextEdit::singleline(&mut self.title_input)
+                            .hint_text(tr("Name, for example: main account"))
+                            .char_limit(TITLE_MAX)
+                            .desired_width(320.0),
+                    );
+                    ui.horizontal(|ui| {
+                        let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if accent_btn(ui, tr("Save"), accent).clicked() || enter {
+                            title_action = Some((a.uuid.clone(), Some(self.title_input.clone())));
+                        }
+                        if !a.title.is_empty() && ui.button(tr("Clear name")).clicked() {
+                            title_action = Some((a.uuid.clone(), Some(String::new())));
+                        }
+                        if ui.button(tr("Cancel")).clicked() {
+                            title_action = Some((a.uuid.clone(), None));
+                        }
+                    });
+                });
+            }
             if self.avatar_edit.as_deref() == Some(a.uuid.as_str()) {
                 card_frame(false, accent).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -2322,10 +3033,17 @@ impl App {
                         .avatar
                         .as_deref()
                         .filter(|id| avatar::PRESETS.iter().any(|p| p.id == *id));
+                    let own_chosen = a.avatar.as_deref() == Some(avatar::CUSTOM_ID);
+                    let own_tex = self.own_avatars.get(&a.uuid).map(|t| t.id());
                     ui.horizontal_wrapped(|ui| {
                         let auto_face = self.faces.get(&a.uuid).map(|t| t.id());
-                        if avatar_tile(ui, auto_face, &a.name, tr("Auto"), current.is_none(), accent).clicked() {
+                        if avatar_tile(ui, auto_face, &a.name, tr("Auto"), current.is_none() && !own_chosen, accent).clicked() {
                             avatar_pick = Some((a.uuid.clone(), None));
+                        }
+                        if own_tex.is_some()
+                            && avatar_tile(ui, own_tex, &a.name, tr("My picture"), own_chosen, accent).clicked()
+                        {
+                            avatar_pick = Some((a.uuid.clone(), Some(avatar::CUSTOM_ID.to_string())));
                         }
                         for p in avatar::PRESETS {
                             let tex = self.avatar_tex.get(p.id).map(|t| t.id());
@@ -2335,6 +3053,24 @@ impl App {
                             }
                         }
                     });
+                    ui.add_space(6.0);
+                    ui.label(muted(tr(avatar::CUSTOM_RULES)));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.avatar_path_input)
+                                .hint_text(tr("Path to a picture or drag the file into the window"))
+                                .desired_width(420.0),
+                        );
+                        if ui.button(tr("Apply")).clicked() {
+                            avatar_action = Some((a.uuid.clone(), false));
+                        }
+                        if own_tex.is_some() && ui.button(tr("Remove picture")).clicked() {
+                            avatar_action = Some((a.uuid.clone(), true));
+                        }
+                    });
+                    if let Some((ok, m)) = &self.avatar_msg {
+                        ui.label(RichText::new(tr_dyn(m)).color(if *ok { accent } else { theme::DANGER }));
+                    }
                 });
             }
             if !a.microsoft && self.skin_edit.as_deref() == Some(a.uuid.as_str()) {
@@ -2370,6 +3106,33 @@ impl App {
         }
         if let Some(u) = toggle_avatar {
             self.avatar_edit = if self.avatar_edit.as_deref() == Some(u.as_str()) { None } else { Some(u) };
+            self.avatar_msg = None;
+        }
+        if let Some(u) = toggle_title {
+            if self.title_edit.as_deref() == Some(u.as_str()) {
+                self.title_edit = None;
+            } else {
+                self.title_input = self
+                    .cfg
+                    .accounts
+                    .iter()
+                    .find(|a| a.uuid == u)
+                    .map(|a| a.title.clone())
+                    .unwrap_or_default();
+                self.title_edit = Some(u);
+            }
+        }
+        if let Some((u, text)) = title_action {
+            if let Some(t) = text {
+                if let Some(acc) = self.cfg.accounts.iter_mut().find(|a| a.uuid == u) {
+                    acc.title = clean_title(&t);
+                    self.dirty = true;
+                }
+            }
+            self.title_edit = None;
+        }
+        if let Some((u, remove)) = avatar_action {
+            self.apply_avatar(&ctx, &u, remove);
         }
         if let Some((u, id)) = avatar_pick {
             if let Some(acc) = self.cfg.accounts.iter_mut().find(|a| a.uuid == u) {
@@ -2385,6 +3148,9 @@ impl App {
             self.apply_skin(&ctx, &u, remove);
         }
         if let Some(u) = del {
+            avatar::remove_custom(&u);
+            self.own_avatars.remove(&u);
+            self.avatar_players.remove(&u);
             skin::remove(&u);
             msauth::forget(&u);
             self.faces.remove(&u);
@@ -2546,7 +3312,30 @@ impl App {
                     }
                 }
             });
+            ui.add_space(4.0);
+            let font_label = match fonts::find(&s.font) {
+                Some(f) => format!("{} ({})", f.label, f.style),
+                None => tr("Standard").to_string(),
+            };
+            egui::ComboBox::from_label(tr("Font"))
+                .selected_text(font_label)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(fonts::find(&s.font).is_none(), tr("Standard")).clicked() {
+                        s.font = String::new();
+                        ch = true;
+                    }
+                    for f in fonts::FONTS.iter() {
+                        let name = format!("{} ({})", f.label, f.style);
+                        if ui.selectable_label(s.font == f.id, name).clicked() {
+                            s.font = f.id.to_string();
+                            ch = true;
+                        }
+                    }
+                });
+            ui.label(muted("The quick brown fox jumps over the lazy dog 0123456789  •  Съешь ещё этих мягких французских булок  •  Їжак, ґанок, є"));
             if ui.button(tr("Reset appearance")).clicked() {
+                s.font = String::new();
                 s.use_custom_accent = false;
                 s.accent = 0;
                 s.palette = 0;
@@ -2607,7 +3396,7 @@ impl App {
                 let path = match kind {
                     CustomKind::Background => self.bg_path_input.clone(),
                     CustomKind::Icon => self.icon_path_input.clone(),
-                    CustomKind::Skin => String::new(),
+                    CustomKind::Skin | CustomKind::Avatar => String::new(),
                 };
                 self.set_custom(&ctx, kind, &path);
             }
@@ -2693,6 +3482,10 @@ impl eframe::App for App {
             theme::apply(ctx, key.0);
             self.applied = key;
         }
+        if self.cfg.settings.font != self.applied_font {
+            fonts::apply(ctx, &self.cfg.settings.font);
+            self.applied_font = self.cfg.settings.font.clone();
+        }
         if (self.cfg.settings.ui_scale - self.applied_zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.cfg.settings.ui_scale);
             self.applied_zoom = self.cfg.settings.ui_scale;
@@ -2740,6 +3533,7 @@ impl eframe::App for App {
         }
         self.poll_icons(ctx);
         self.poll(ctx);
+        self.tick_animations(ctx);
 
         let snap = self.progress.as_ref().map(|p| p.snapshot());
         if let Some(s) = &snap {
@@ -2775,6 +3569,7 @@ impl eframe::App for App {
         self.drop_window(ctx);
         self.import_window(ctx);
         self.export_window(ctx);
+        self.shot_viewer(ctx);
 
         if self.dirty {
             self.cfg.save();
@@ -2867,7 +3662,6 @@ fn mod_icon(ui: &mut egui::Ui, title: &str, tex: Option<egui::TextureId>, size: 
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 tint,
             );
-            painter.rect_stroke(rect, theme::round(6.0), Stroke::new(1.0, theme::border()));
         }
         None => {
             painter.rect_filled(rect, theme::round(6.0), theme::surface());
@@ -2970,6 +3764,8 @@ enum Icon {
     Download,
     User,
     Sliders,
+    Layers,
+    Image,
 }
 
 fn paint_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, col: Color32) {
@@ -2999,6 +3795,18 @@ fn paint_icon(p: &egui::Painter, icon: Icon, c: egui::Pos2, col: Color32) {
                 p.line_segment([c + vec2(-7.0, y), c + vec2(7.0, y)], st);
                 p.circle_filled(c + vec2(x, y), 2.6, col);
             }
+        }
+        Icon::Layers => {
+            for dy in [-6.5, -1.5, 3.5] {
+                p.rect_filled(egui::Rect::from_min_size(c + vec2(-7.0, dy), vec2(14.0, 3.2)), 1.5, col);
+            }
+        }
+        Icon::Image => {
+            p.rect_stroke(egui::Rect::from_center_size(c, vec2(16.0, 13.0)), 2.5, st);
+            p.circle_filled(c + vec2(-3.0, -2.0), 1.8, col);
+            p.line_segment([c + vec2(-7.0, 4.0), c + vec2(-2.0, 0.0)], st);
+            p.line_segment([c + vec2(-2.0, 0.0), c + vec2(2.0, 3.0)], st);
+            p.line_segment([c + vec2(2.0, 3.0), c + vec2(4.0, 1.5)], st);
         }
     }
 }
@@ -3262,4 +4070,13 @@ fn palette_card(ui: &mut egui::Ui, pal: &theme::Palette, selected: bool, accent:
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// The sooner of two waiting times.
+fn earliest(a: Option<std::time::Duration>, b: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
 }
